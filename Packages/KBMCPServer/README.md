@@ -145,11 +145,14 @@ out.
 A nested skill (a `SKILL.md` below another skill's root) is registered as a skill of its own, with its own path and
 frontmatter. Every path belongs to exactly one skill, the one whose root is the innermost containing it, so the result
 never depends on the order skills are registered in:
-- **Reads, listings and directory reads** of anything inside a nested skill's root are answered by the nested skill,
-  whether either skill is static or dynamic. The enclosing skill never serves its own copy there.
+- **Only static skills nest.** A dynamic skill may neither contain another skill nor sit inside one. Its files are
+  known only when read, so neither its manifest nor the tree around it could be checked. The full
+  `MCPRequestHandler` initializer throws an `MCPSkillError` naming both skills, whichever was registered first. A
+  dynamic skill beside other skills, with no root inside another's, is served as usual.
+- **Reads, listings and directory reads** of anything inside a nested skill's root are answered by the nested skill.
+  The enclosing skill never serves its own copy there.
 - **The enclosing skill's manifest** is still complete, as SEP-2640 requires: its own files plus each listed nested
-  skill's files, with the nested skill's digests. When the enclosing skill or any skill it includes is dynamic, no
-  digests can be stated, and its `resources` is `"dynamic"`.
+  skill's files, with the nested skill's digests.
 - **An unlisted skill nested in a listed one** stays unlisted. Its subtree is left out of the enclosing skill's
   manifest, `resources/list` (the provider's entries under it included) and the enclosing skill's directory listings.
   It is still served to a client that knows its URI: `skills/get`, `resources/read`, and `resources/directory/read`
@@ -159,11 +162,12 @@ A path is a file or a directory, never both. A skill with a file below another o
 with a declared directory at or below a file, throws `MCPSkillError` at registration. The full `MCPRequestHandler`
 initializer throws when the skills disagree:
 - two skills share a root;
+- a dynamic skill contains another skill or sits inside one;
 - a path is a file in one skill and a directory in another (another skill's root included);
-- an enclosing skill holds a file inside a static nested skill that the nested skill lacks or gives different bytes.
+- an enclosing skill holds a file inside a nested skill that the nested skill lacks or gives different bytes;
+- a skill's complete manifest, its listed nested skills' files included, exceeds the per-skill limits.
 
-Inside a dynamic nested skill, the enclosing skill's copies are simply never served. A dynamic skill's generated files
-are checked when read: a file wins, and anything generated below it is dropped. `resources/directory/read` on any file
+A dynamic skill's generated files are checked when read: a file wins, and anything generated below it is dropped. `resources/directory/read` on any file
 URI is `-32602`.
 
 `MCPSkill(path:frontmatter:directory:)` reads the directory once, at registration. Every regular file is a file of the
