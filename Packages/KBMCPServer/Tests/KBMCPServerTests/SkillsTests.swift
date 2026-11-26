@@ -187,7 +187,6 @@ import Testing
         try FileManager.default.createDirectory(at: root.appendingPathComponent("references"), withIntermediateDirectories: true)
         try Data(GitWorkflow.skillMD.utf8).write(to: root.appendingPathComponent("SKILL.md"))
         try Data(GitWorkflow.guide.utf8).write(to: root.appendingPathComponent("references/GUIDE.md"))
-        try Data("ignored".utf8).write(to: root.appendingPathComponent(".DS_Store"))
         let skill = try MCPSkill(path: "git-workflow", frontmatter: GitWorkflow.frontmatter, directory: root)
         let fromDisk = try await listEntries(handler([skill]))
         let inMemory = try await listEntries(handler([try GitWorkflow.skill()]))
@@ -224,17 +223,6 @@ import Testing
         let directory = makeExtendedHandler(nonce: nonce, skills: [skill], directoryRead: true)
         let children = try await allPages("resources/directory/read", params: ["uri": "skill://live"], send: direct(directory))
         #expect(uris(children, key: "resources") == ["skill://live/SKILL.md"])
-    }
-
-    @Test func theProviderIsAskedFirstAndURIsAreListedOnce() async throws {
-        let shadow = MCPResourceProvider([
-            (MCPResource(uri: GitWorkflow.guideURI, name: "shadow", mimeType: "text/plain"), .text("shadow-\(nonce)"))
-        ])
-        let handler = makeExtendedHandler(nonce: nonce, resources: shadow, skills: [try GitWorkflow.skill()])
-        let listed = uris(try await allPages("resources/list", send: direct(handler)), key: "resources")
-        #expect(listed == [GitWorkflow.guideURI, GitWorkflow.uri])
-        let read = try await read(handler, GitWorkflow.guideURI)
-        #expect(read["result"]?["contents"]?.arrayValue?.first?["text"] == .string("shadow-\(nonce)"))
     }
 
     // MARK: - Registration rules

@@ -13,6 +13,8 @@ public final class MCPRequestHandler: Sendable {
 
     /// The page size `resources/list`, `skills/list` and `resources/directory/read` use by default.
     public static let defaultPageSize = 100
+    /// The largest page size a handler uses; a larger `pageSize` is clamped to it.
+    public static let maxPageSize = 10_000
 
     private let serverName: String
     private let serverVersion: String
@@ -48,7 +50,7 @@ public final class MCPRequestHandler: Sendable {
     /// - `skillsDirectoryRead`: also declares `directoryRead` and serves `resources/directory/read`.
     ///   It has no effect without `skills`.
     /// - `pageSize`: the most items one page of `resources/list`, `skills/list` or
-    ///   `resources/directory/read` carries (at least 1).
+    ///   `resources/directory/read` carries, clamped to `1...maxPageSize`.
     public init(
         serverName: String,
         serverVersion: String,
@@ -68,7 +70,7 @@ public final class MCPRequestHandler: Sendable {
         var seenPaths = Set<String>()
         self.skills = skills.map { $0.filter { seenPaths.insert($0.path).inserted } }
         self.directoryRead = skills != nil && skillsDirectoryRead
-        self.pageSize = max(1, pageSize)
+        self.pageSize = min(max(1, pageSize), Self.maxPageSize)
     }
 
     /// Handles one HTTP POST body. Returns the response body, or `nil` when the body held only

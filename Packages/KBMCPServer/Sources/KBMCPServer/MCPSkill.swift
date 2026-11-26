@@ -88,29 +88,35 @@ public struct MCPSkill: Sendable {
     }
 
     /// A skill read from a directory on disk, once, here. Every regular file below `directory` is
-    /// a file of the skill; hidden files (a name starting with `.`) are skipped.
+    /// a file of the skill, hidden ones (`.support.md`, `.config/…`) included, at its path relative
+    /// to the directory. A symbolic link is followed only when everything it resolves to stays inside
+    /// the directory and ends at a regular file (served at the link's own path); a link that leads
+    /// outside, or to anything but a regular file, is left out. Linked directories are not descended.
     public init(path: String, frontmatter: MCPValue, directory: URL, listed: Bool = true) throws {
-        let root = directory.resolvingSymlinksInPath().standardizedFileURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        let manager = FileManager.default
+        guard let root = Self.canonicalPath(directory.path),
+              (try? manager.attributesOfItem(atPath: root)[.type] as? FileAttributeType) == .typeDirectory,
+              let enumerator = manager.enumerator(atPath: root)
+        else {
             throw MCPSkillError("Skill directory not found: \(directory.path)")
         }
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            throw MCPSkillError("Skill directory cannot be read: \(directory.path)")
-        }
-        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        let prefix = root.hasSuffix("/") ? root : root + "/"
         var files: [String: Data] = [:]
-        for case let url as URL in enumerator {
-            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-            let full = url.resolvingSymlinksInPath().standardizedFileURL.path
-            guard full.hasPrefix(prefix) else { continue }
-            files[String(full.dropFirst(prefix.count))] = try Data(contentsOf: url)
+        while let relative = enumerator.nextObject() as? String {
+            guard let resolved = Self.canonicalPath(prefix + relative), resolved.hasPrefix(prefix),
+                  (try? manager.attributesOfItem(atPath: resolved)[.type] as? FileAttributeType) == .typeRegular
+            else { continue }
+            files[relative] = try Data(contentsOf: URL(fileURLWithPath: resolved))
         }
         try self.init(path: path, frontmatter: frontmatter, files: files, listed: listed)
+    }
+
+    /// The path with every symbolic link, `.` and `..` resolved (`realpath(3)`), or nil when it
+    /// does not exist.
+    private static func canonicalPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     /// A skill whose files are generated when read. `files` is called for every read and listing

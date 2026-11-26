@@ -54,27 +54,36 @@ extension MCPRequestHandler {
 
     // MARK: - Methods
 
+    /// The provider's resources, then every listed skill's files, each URI once. A URI that is a file
+    /// of any served skill, listed or not, belongs to the skill: the provider's entry for it is
+    /// dropped, so the listing never disagrees with a skill's manifest or reveals an unlisted skill.
     private func listResources(params: MCPValue) async throws -> MCPValue {
-        var resources = try await resourceProvider?.list() ?? []
-        var seen = Set(resources.map(\.uri))
-        for skill in servedSkills where skill.listed {
+        var skillFiles: [MCPResource] = []
+        var owned = Set<String>()
+        for skill in servedSkills {
             for file in try await skill.currentFiles() {
                 let resource = resource(for: file, of: skill)
-                if seen.insert(resource.uri).inserted { resources.append(resource) }
+                owned.insert(resource.uri)
+                if skill.listed { skillFiles.append(resource) }
             }
         }
+        var seen = Set<String>()
+        let provided = try await resourceProvider?.list() ?? []
+        let resources = (provided.filter { !owned.contains($0.uri) } + skillFiles).filter { seen.insert($0.uri).inserted }
         return try page(resources.map(\.wireValue), params: params, key: "resources")
     }
 
+    /// A skill's own files are always served from the skill, so a read matches its manifest's
+    /// digest and size; any other URI goes to the provider.
     private func readResource(params: MCPValue) async throws -> MCPValue {
         let uri = try requiredURI(params)
-        if let contents = try await resourceProvider?.read(uri) {
-            return ["contents": [contents.wireValue]]
-        }
         for skill in servedSkills where uri.hasPrefix(skill.rootURI + "/") {
             let relative = String(uri.dropFirst(skill.rootURI.count + 1))
             guard let file = try await skill.currentFiles().first(where: { $0.relativePath == relative }) else { continue }
             return ["contents": [contents(of: file, uri: uri)]]
+        }
+        if let contents = try await resourceProvider?.read(uri) {
+            return ["contents": [contents.wireValue]]
         }
         throw RPCError.invalidParams("Resource not found", uri: .string(uri))
     }
@@ -144,10 +153,13 @@ extension MCPRequestHandler {
         return MCPResource(uri: uri, name: name, mimeType: mimeType, size: file.data.count)
     }
 
-    /// Text for a textual MIME type whose bytes are UTF-8; base64 `blob` otherwise.
+    /// Text for a textual MIME type when the text's UTF-8 is exactly the file's bytes (a byte-order
+    /// mark included); base64 `blob` otherwise. Either way the client gets the bytes the manifest's
+    /// `digest` and `size` describe.
     private func contents(of file: (relativePath: String, data: Data), uri: String) -> MCPValue {
         let mimeType = MCPSkill.mimeType(for: file.relativePath)
-        if MCPSkill.isTextual(mimeType), let text = String(data: file.data, encoding: .utf8) {
+        let text = String(decoding: file.data, as: UTF8.self)
+        if MCPSkill.isTextual(mimeType), Data(text.utf8) == file.data {
             return MCPResourceContents(uri: uri, mimeType: mimeType, body: .text(text)).wireValue
         }
         return MCPResourceContents(uri: uri, mimeType: mimeType, body: .blob(file.data)).wireValue
@@ -173,7 +185,8 @@ extension MCPRequestHandler {
         default:
             throw RPCError.invalidParams("Invalid cursor")
         }
-        let end = min(start + pageSize, items.count)
+        // `start` is in `0..<items.count` (or 0 for an empty list), so neither side can overflow.
+        let end = start + min(pageSize, items.count - start)
         var result: [String: MCPValue] = [key: .array(Array(items[start..<end]))]
         if end < items.count {
             result["nextCursor"] = .string(Data("\(Self.cursorPrefix)\(end)".utf8).base64EncodedString())
