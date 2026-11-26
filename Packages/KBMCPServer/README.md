@@ -121,7 +121,7 @@ let gitWorkflow = try MCPSkill(
     directory: Bundle.main.url(forResource: "git-workflow", withExtension: nil)!
 )
 
-let handler = MCPRequestHandler(
+let handler = try MCPRequestHandler(            // throws if the skills don't form one tree
     serverName: "myapp",
     serverVersion: "1.0.0",
     instructions: "Load skill://git-workflow/SKILL.md before touching the repository.",
@@ -141,7 +141,16 @@ field and refuse the skill on any difference.
 its entry carries `"resources": "dynamic"` instead of digests. Pass `listed: false` to serve a skill only to clients
 that already know its URI: `skills/get` and `resources/read` answer for it, `skills/list` and `resources/list` leave it
 out. A nested skill (a `SKILL.md` below another skill's root) is registered as a skill of its own, with its own path
-and frontmatter; its files are also files of the enclosing skill, so give both the same bytes.
+and frontmatter; its files are also files of the enclosing skill, so give both the same bytes. An unlisted skill
+nested in a listed one stays unlisted: its subtree is left out of the enclosing skill's manifest, of `resources/list`
+(the provider's entries under it included) and of the enclosing skill's directory listings, and it is still served to a
+client that knows its URI (`skills/get`, `resources/read`, and `resources/directory/read` from its own root down).
+
+A path is a file or a directory, never both. A skill with a file below another of its files (`a` and `a/b.txt`) or a
+declared directory at or below a file throws `MCPSkillError` at registration. The full `MCPRequestHandler`
+initializer throws when the skills disagree: a path that is a file in one skill and a directory in another (another
+skill's root included), or a file two skills give different bytes. A dynamic skill's generated files are checked when
+read: a file wins, and anything generated below it is dropped. `resources/directory/read` on any file URI is `-32602`.
 
 `MCPSkill(path:frontmatter:directory:)` reads the directory once, at registration. Every regular file is a file of the
 skill, hidden ones (`.support.md`, `.config/settings.json`) included, and every real subdirectory, empty ones included,
@@ -182,7 +191,8 @@ parameter defaults to `MCPHTTPServer.defaultConnectionTimeout` (30 seconds).
   bytes, or nil when nothing needs an answer. `supportedProtocolVersions` lists the protocol versions it speaks. The
   four-argument initializer serves tools only; the full one adds `resources:`, `skills:`, `skillsDirectoryRead:` and
   `pageSize:` (the most items on one page of a paginated list, `defaultPageSize` = 100, clamped to
-  `1...maxPageSize`, which is 10,000).
+  `1...maxPageSize`, which is 10,000). The full one `throws` `MCPSkillError` when the skills do not form one tree;
+  the four-argument one cannot fail.
 - `MCPTool`: a name, title, description, `inputSchema`, `readOnly` and `destructive` flags (both default to false), and
   an async throwing handler. Built with `handler:`, it maps arguments to one `MCPValue`; built with `content:`, to
   `[MCPContent]`. Both forms expose `handler` (an `MCPValue`; for a content tool, the blocks' wire form) and
