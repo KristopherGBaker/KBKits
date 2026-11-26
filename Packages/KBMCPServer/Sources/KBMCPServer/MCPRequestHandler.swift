@@ -55,7 +55,8 @@ public final class MCPRequestHandler: Sendable {
     ///   `resources/directory/read` carries, clamped to `1...maxPageSize`.
     ///
     /// Throws `MCPSkillError` when the skills do not form one consistent tree: two skills with the
-    /// same root, a path that is a file in one skill and a directory in another (a nested skill's
+    /// same root, a dynamic skill that contains another skill or sits inside one (only static skills
+    /// nest), a path that is a file in one skill and a directory in another (a nested skill's
     /// root included), or an enclosing skill holding a file inside a static nested skill that the
     /// nested skill lacks or gives different bytes.
     public convenience init(

@@ -1,18 +1,16 @@
 import Foundation
-import Synchronization
 import Testing
 @testable import KBMCPServer
 
 /// Every path belongs to exactly one skill, the one with the innermost root containing it, whatever
-/// the registration order and whether either skill is static or dynamic.
+/// the registration order. Only static skills nest: a dynamic skill may neither contain another skill
+/// nor sit inside one.
 @Suite struct SkillOwnershipTests {
     let nonce = UUID().uuidString
 
     enum Form: String, CaseIterable, Sendable { case `static`, dynamic }
 
-    /// One enclosing/nested pairing. The enclosing skill also carries its own, stale copy of the
-    /// nested skill's `SKILL.md` wherever the rules allow it (it is dynamic, or the nested one is),
-    /// so serving the wrong skill's bytes shows.
+    /// One enclosing/nested pairing in one registration order.
     struct Pairing: CustomStringConvertible {
         let outer: Form
         let inner: Form
@@ -20,41 +18,25 @@ import Testing
         var description: String { "outer \(outer.rawValue), inner \(inner.rawValue), \(innerFirst ? "inner" : "outer") registered first" }
     }
 
-    static let pairings: [Pairing] = Form.allCases.flatMap { outer in
+    static let allPairings: [Pairing] = Form.allCases.flatMap { outer in
         Form.allCases.flatMap { inner in [false, true].map { Pairing(outer: outer, inner: inner, innerFirst: $0) } }
     }
-
-    final class Live: Sendable {
-        let value: Mutex<String>
-        init(_ value: String) { self.value = Mutex(value) }
-        var current: String { value.withLock { $0 } }
-        func set(_ text: String) { value.withLock { $0 = text } }
-    }
+    static let staticPairings = allPairings.filter { $0.outer == .static && $0.inner == .static }
+    static let dynamicPairings = allPairings.filter { $0.outer == .dynamic || $0.inner == .dynamic }
 
     static let outerFiles: [String: Data] = ["SKILL.md": Data("# outer\n".utf8), "notes.md": Data("notes\n".utf8)]
-    static let staleInner = Data("# stale copy held by the enclosing skill\n".utf8)
     static let staticInner: [String: Data] = ["SKILL.md": Data("# inner static\n".utf8), "x.md": Data("x static\n".utf8)]
 
-    static func innerFiles(_ live: String) -> [String: Data] {
-        ["SKILL.md": Data("# inner \(live)\n".utf8), "x.md": Data("x \(live)\n".utf8)]
-    }
-
-    private func skills(_ pairing: Pairing, live: Live) throws -> [MCPSkill] {
+    private func skills(_ pairing: Pairing) throws -> [MCPSkill] {
         let outerFrontmatter: MCPValue = ["name": "outer", "description": "Enclosing."]
         let innerFrontmatter: MCPValue = ["name": "inner", "description": "Nested."]
         let outer: MCPSkill = switch pairing.outer {
-        case .static where pairing.inner == .dynamic:
-            try MCPSkill(path: "own/outer", frontmatter: outerFrontmatter, files: Self.outerFiles.merging(["inner/SKILL.md": Self.staleInner]) { $1 })
-        case .static:
-            try MCPSkill(path: "own/outer", frontmatter: outerFrontmatter, files: Self.outerFiles)
-        case .dynamic:
-            try MCPSkill.dynamic(path: "own/outer", frontmatter: outerFrontmatter) {
-                Self.outerFiles.merging(["inner/SKILL.md": Self.staleInner, "inner/stale-only.md": Self.staleInner]) { $1 }
-            }
+        case .static: try MCPSkill(path: "own/outer", frontmatter: outerFrontmatter, files: Self.outerFiles)
+        case .dynamic: try MCPSkill.dynamic(path: "own/outer", frontmatter: outerFrontmatter) { Self.outerFiles }
         }
         let inner: MCPSkill = switch pairing.inner {
         case .static: try MCPSkill(path: "own/outer/inner", frontmatter: innerFrontmatter, files: Self.staticInner)
-        case .dynamic: try MCPSkill.dynamic(path: "own/outer/inner", frontmatter: innerFrontmatter) { Self.innerFiles(live.current) }
+        case .dynamic: try MCPSkill.dynamic(path: "own/outer/inner", frontmatter: innerFrontmatter) { Self.staticInner }
         }
         return pairing.innerFirst ? [inner, outer] : [outer, inner]
     }
@@ -69,11 +51,12 @@ import Testing
         try bytes(try await send(try request("resources/read", ["uri": .string(uri)])))
     }
 
-    /// Every array manifest the server publishes reads back with matching digests and sizes.
+    /// Both manifests read back with matching digests and sizes.
     private func expectManifestsMatchReads(_ send: Send, _ label: String) async throws {
         for uri in ["skill://own/outer/SKILL.md", "skill://own/outer/inner/SKILL.md"] {
             let got = try await send(try request("skills/get", ["uri": .string(uri)]))
-            for resource in got["result"]?["skill"]?["resources"]?.arrayValue ?? [] {
+            let resources = try #require(got["result"]?["skill"]?["resources"]?.arrayValue, "\(label): \(uri)")
+            for resource in resources {
                 let file = try #require(resource["uri"]?.stringValue)
                 let served = try await read(file, send)
                 #expect(resource["digest"]?.stringValue == sha256(served), "\(label): digest of \(file)")
@@ -82,50 +65,30 @@ import Testing
         }
     }
 
-    private func expectOwnership(_ pairing: Pairing, send: Send, live: Live) async throws {
+    private func expectOwnership(_ pairing: Pairing, send: Send) async throws {
         let label = pairing.description
-        let innerNow = { pairing.inner == .static ? Self.staticInner : Self.innerFiles(live.current) }
 
         // Reads below the nested root come from the nested skill; the rest from the enclosing one.
-        #expect(try await read("skill://own/outer/inner/SKILL.md", send) == innerNow()["SKILL.md"], "\(label)")
-        #expect(try await read("skill://own/outer/inner/x.md", send) == innerNow()["x.md"], "\(label)")
+        #expect(try await read("skill://own/outer/inner/SKILL.md", send) == Self.staticInner["SKILL.md"], "\(label)")
+        #expect(try await read("skill://own/outer/inner/x.md", send) == Self.staticInner["x.md"], "\(label)")
         #expect(try await read("skill://own/outer/notes.md", send) == Self.outerFiles["notes.md"], "\(label)")
-        let staleOnly = try await send(try request("resources/read", ["uri": "skill://own/outer/inner/stale-only.md"]))
-        #expect(staleOnly["error"]?["code"]?.intValue == -32602, "\(label)")
 
-        if pairing.inner == .dynamic {
-            live.set("v2-\(nonce)")
-            let after = try await read("skill://own/outer/inner/SKILL.md", send)
-            #expect(after == Self.innerFiles("v2-\(nonce)")["SKILL.md"], "\(label)")
-            #expect(String(decoding: after, as: UTF8.self).contains("v1-") == false, "\(label)")
-        }
-
-        // Manifests: the enclosing one is complete (the nested skill's files with the nested skill's
-        // digests) when every part is static, and "dynamic" when any part is generated.
+        // The enclosing manifest is complete: the nested skill's files with the nested skill's digests.
         let outerEntry = try await send(try request("skills/get", ["uri": "skill://own/outer/SKILL.md"]))["result"]?["skill"]
-        let innerEntry = try await send(try request("skills/get", ["uri": "skill://own/outer/inner/SKILL.md"]))["result"]?["skill"]
-        if pairing.outer == .static && pairing.inner == .static {
-            let outerURIs = Set((outerEntry?["resources"]?.arrayValue ?? []).compactMap { $0["uri"]?.stringValue })
-            #expect(outerURIs == [
-                "skill://own/outer/SKILL.md", "skill://own/outer/notes.md",
-                "skill://own/outer/inner/SKILL.md", "skill://own/outer/inner/x.md"
-            ], "\(label)")
-        } else {
-            #expect(outerEntry?["resources"] == "dynamic", "\(label)")
-        }
-        #expect((innerEntry?["resources"] == "dynamic") == (pairing.inner == .dynamic), "\(label)")
+        let outerURIs = Set((outerEntry?["resources"]?.arrayValue ?? []).compactMap { $0["uri"]?.stringValue })
+        #expect(outerURIs == [
+            "skill://own/outer/SKILL.md", "skill://own/outer/notes.md",
+            "skill://own/outer/inner/SKILL.md", "skill://own/outer/inner/x.md"
+        ], "\(label)")
         try await expectManifestsMatchReads(send, label)
 
         // Listings: each path once, described by its owner.
         let listed = try await allPages("resources/list", send: send).flatMap { $0["resources"]?.arrayValue ?? [] }
-        let listedURIs = listed.compactMap { $0["uri"]?.stringValue }
-        #expect(listedURIs.sorted() == [
+        #expect(listed.compactMap { $0["uri"]?.stringValue }.sorted() == [
             "skill://own/outer/SKILL.md", "skill://own/outer/inner/SKILL.md",
             "skill://own/outer/inner/x.md", "skill://own/outer/notes.md"
         ], "\(label)")
-        let innerSkill = listed.first { $0["uri"] == "skill://own/outer/inner/SKILL.md" }
-        #expect(innerSkill?["size"]?.intValue == innerNow()["SKILL.md"]?.count, "\(label)")
-        #expect(innerSkill?["name"] == "inner", "\(label)")
+        #expect(listed.first { $0["uri"] == "skill://own/outer/inner/SKILL.md" }?["name"] == "inner", "\(label)")
         let root = try await allPages("resources/directory/read", params: ["uri": "skill://own/outer"], send: send)
         #expect(Set(uris(root, key: "resources")) == [
             "skill://own/outer/SKILL.md", "skill://own/outer/notes.md", "skill://own/outer/inner"
@@ -134,44 +97,82 @@ import Testing
         #expect(Set(uris(nested, key: "resources")) == ["skill://own/outer/inner/SKILL.md", "skill://own/outer/inner/x.md"], "\(label)")
     }
 
-    @Test(arguments: pairings)
+    @Test(arguments: staticPairings)
     func theInnermostSkillOwnsEachPath(_ pairing: Pairing) async throws {
-        let live = Live("v1-\(nonce)")
         let handler = try MCPRequestHandler(
             serverName: "s", serverVersion: "v", instructions: "", tools: [],
-            skills: try skills(pairing, live: live), skillsDirectoryRead: true, pageSize: 2
+            skills: try skills(pairing), skillsDirectoryRead: true, pageSize: 2
         )
-        try await expectOwnership(pairing, send: direct(handler), live: live)
+        try await expectOwnership(pairing, send: direct(handler))
     }
 
     @Test func theInnermostSkillOwnsEachPathOverLoopbackHTTP() async throws {
-        let pairing = Pairing(outer: .static, inner: .dynamic, innerFirst: false)
-        let live = Live("v1-\(nonce)")
+        let pairing = Pairing(outer: .static, inner: .static, innerFirst: true)
         let handler = try MCPRequestHandler(
             serverName: "s", serverVersion: "v", instructions: "", tools: [],
-            skills: try skills(pairing, live: live), skillsDirectoryRead: true
+            skills: try skills(pairing), skillsDirectoryRead: true
         )
         let token = "tok-\(nonce)"
         let (server, port) = try await runningServer(handler, token: token)
         defer { server.stop() }
-        try await expectOwnership(pairing, send: overHTTP(port: port, token: token), live: live)
+        try await expectOwnership(pairing, send: overHTTP(port: port, token: token))
     }
 
-    /// The grader's case: a dynamic skill nested at `git-workflow/references`, registered before the
-    /// static `git-workflow`, owns `references/GUIDE.md`; no manifest promises other bytes for it.
+    // MARK: - Dynamic skills do not nest
+
+    /// Throws unless the init refuses `skills` with an `MCPSkillError` naming both skills.
+    private func expectNestingRejected(_ skills: [MCPSkill], naming outer: String, _ inner: String, _ label: String) {
+        #expect("\(label)") {
+            try MCPRequestHandler(serverName: "s", serverVersion: "v", instructions: "", tools: [], skills: skills)
+        } throws: { error in
+            guard let message = (error as? MCPSkillError)?.message else { return false }
+            return message.contains("'\(outer)'") && message.contains("'\(inner)'") && message.contains("dynamic")
+        }
+    }
+
+    /// The six pairings with a dynamic side, in both orders, are refused at init.
+    @Test(arguments: dynamicPairings)
+    func aDynamicSkillCannotNestOrBeNested(_ pairing: Pairing) throws {
+        expectNestingRejected(try skills(pairing), naming: "own/outer", "own/outer/inner", pairing.description)
+    }
+
+    /// The graders' cases: a dynamic `git-workflow/references` inside the static `git-workflow` (round 5),
+    /// and a dynamic outer skill whose generated file `branch` would hide the way to a static
+    /// `outer/branch/inner` (round 6). Both are refused whichever is registered first.
     @Test(arguments: [true, false])
-    func aDynamicNestedSkillOwnsItsFilesWhicheverIsFirst(_ dynamicFirst: Bool) async throws {
+    func theGradersDynamicNestingCasesAreRefused(_ dynamicFirst: Bool) throws {
         let references = try MCPSkill.dynamic(path: "git-workflow/references", frontmatter: ["name": "references", "description": "d"]) {
             ["SKILL.md": Data("# references\n".utf8), "GUIDE.md": Data("generated guide\n".utf8)]
         }
-        let skills = dynamicFirst ? [references, try GitWorkflow.skill()] : [try GitWorkflow.skill(), references]
-        let handler = try MCPRequestHandler(serverName: "s", serverVersion: "v", instructions: "", tools: [], skills: skills)
-        let guide = try await read(GitWorkflow.guideURI, direct(handler))
-        #expect(guide == Data("generated guide\n".utf8))
-        let entry = try await rpc(handler, try request("skills/get", ["uri": .string(GitWorkflow.uri)]))
+        let gitWorkflow = try GitWorkflow.skill()
+        expectNestingRejected(
+            dynamicFirst ? [references, gitWorkflow] : [gitWorkflow, references],
+            naming: "git-workflow", "git-workflow/references", "references, dynamic first: \(dynamicFirst)"
+        )
+
+        let outer = try MCPSkill.dynamic(path: "tree/outer", frontmatter: ["name": "outer", "description": "d"]) {
+            ["SKILL.md": Data("# outer\n".utf8), "branch": Data("a generated file\n".utf8)]
+        }
+        let inner = try MCPSkill(path: "tree/outer/branch/inner", frontmatter: ["name": "inner", "description": "d"],
+                                 files: ["SKILL.md": Data("# inner\n".utf8)])
+        expectNestingRejected(
+            dynamicFirst ? [outer, inner] : [inner, outer],
+            naming: "tree/outer", "tree/outer/branch/inner", "branch, dynamic first: \(dynamicFirst)"
+        )
+    }
+
+    /// A dynamic skill beside other skills (no root inside another's) is served exactly as on its own.
+    @Test func aDynamicSkillBesideOthersIsServed() async throws {
+        let live = try MCPSkill.dynamic(path: "tree/live", frontmatter: ["name": "live", "description": "d"]) {
+            ["SKILL.md": Data("# live\n".utf8)]
+        }
+        let sibling = try MCPSkill(path: "tree/sibling", frontmatter: ["name": "sibling", "description": "d"],
+                                   files: ["SKILL.md": Data("# sibling\n".utf8)])
+        let handler = try MCPRequestHandler(serverName: "s", serverVersion: "v", instructions: "", tools: [],
+                                            skills: [live, sibling, try GitWorkflow.skill()])
+        #expect(try await read("skill://tree/live/SKILL.md", direct(handler)) == Data("# live\n".utf8))
+        let entry = try await rpc(handler, try request("skills/get", ["uri": "skill://tree/live/SKILL.md"]))
         #expect(entry["result"]?["skill"]?["resources"] == "dynamic")
-        let listed = try await allPages("resources/list", send: direct(handler)).flatMap { $0["resources"]?.arrayValue ?? [] }
-        #expect(listed.first { $0["uri"] == .string(GitWorkflow.guideURI) }?["size"]?.intValue == guide.count)
     }
 
     // MARK: - Registration

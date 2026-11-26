@@ -184,12 +184,13 @@ extension MCPRequestHandler {
 
     /// The entry `skills/list` and `skills/get` publish. Its manifest is complete (SEP-2640): the
     /// skill's own files, and each listed child skill's published files with the child's digests.
-    /// An unlisted child's subtree is left out. When the skill, or any child it includes, is
-    /// dynamic, no digests can be stated and `resources` is `"dynamic"`.
+    /// An unlisted child's subtree is left out. A dynamic skill, which never nests or is nested
+    /// (`checkTree(of:)`), publishes `"resources": "dynamic"`.
     private func entry(for skill: MCPSkill) -> MCPValue {
         ["uri": .string(skill.uri), "frontmatter": skill.frontmatter, "resources": manifest(of: skill).map(MCPValue.array) ?? "dynamic"]
     }
 
+    /// A static skill's complete manifest, or nil for a dynamic skill.
     private func manifest(of skill: MCPSkill) -> [MCPValue]? {
         guard case .files(let files, _) = skill.content else { return nil }
         let nested = nestedSkills(within: skill).map(\.pathSegments)
@@ -202,9 +203,9 @@ extension MCPRequestHandler {
                 "size": .number(Double(file.data.count))
             ]
         }
+        // Every skill nested in a static one is static (`checkTree(of:)`), so each has a manifest.
         for child in childSkills(of: skill) where child.listed {
-            guard let childManifest = manifest(of: child) else { return nil }
-            result += childManifest
+            result += manifest(of: child) ?? []
         }
         return result
     }
@@ -228,15 +229,13 @@ extension MCPRequestHandler {
 
     /// Throws unless the skills form one tree:
     /// - no two skills share a root;
+    /// - a dynamic skill neither contains another skill nor sits inside one: its files are known
+    ///   only when read, so neither its manifest nor the tree around it could be checked here;
     /// - no path is a file in one place and a directory (a skill root, an ancestor of a file, or a
     ///   declared directory) in another;
-    /// - a file an enclosing skill holds inside a static nested skill's root is one the nested skill
-    ///   has too, with the same bytes (the nested skill owns that path, so anything else would be a
-    ///   copy no read ever serves). Inside a dynamic nested skill the enclosing skill's copies are
-    ///   simply never served.
-    ///
-    /// A dynamic skill's root counts as a directory; its files are only known when read, where a file
-    /// wins over a directory at the same path.
+    /// - a file an enclosing skill holds inside a nested skill's root is one the nested skill has
+    ///   too, with the same bytes (the nested skill owns that path, so anything else would be a copy
+    ///   no read ever serves).
     static func checkTree(of skills: [MCPSkill]) throws {
         var roots: [[String]: String] = [:]
         for skill in skills {
@@ -245,11 +244,24 @@ extension MCPRequestHandler {
             }
             roots[skill.pathSegments] = skill.path
         }
+        // Sorted so the pair named is the same whatever the registration order.
+        let byPath = skills.sorted { $0.path < $1.path }
+        for outer in byPath {
+            for inner in byPath where inner.pathSegments.count > outer.pathSegments.count
+                && inner.pathSegments.starts(with: outer.pathSegments) && (outer.isDynamic || inner.isDynamic) {
+                let dynamic = outer.isDynamic ? outer.path : inner.path
+                throw MCPSkillError(
+                    "Skill '\(inner.path)' is nested in skill '\(outer.path)', but '\(dynamic)' is dynamic: "
+                        + "a dynamic skill may neither contain another skill nor sit inside one."
+                )
+            }
+        }
         for skill in skills {
             guard case .files(let skillFiles, _) = skill.content else { continue }
             for file in skillFiles {
                 let full = skill.pathSegments + file.relativePath.split(separator: "/").map(String.init)
                 let owner = skills.filter { full.starts(with: $0.pathSegments) }.max { $0.pathSegments.count < $1.pathSegments.count }
+                // A nested owner is static, checked above.
                 guard let owner, owner.path != skill.path, case .files(let ownerFiles, _) = owner.content else { continue }
                 let relative = full.dropFirst(owner.pathSegments.count).joined(separator: "/")
                 guard ownerFiles.contains(where: { $0.relativePath == relative }) else {
