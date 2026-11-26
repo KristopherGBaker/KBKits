@@ -116,24 +116,33 @@ func pngFixture() throws -> Data {
 
 // MARK: - Handlers
 
+/// The full-init handler for fixtures that form a valid tree. An init error is recorded as a test
+/// issue (and a tools-only handler returned) rather than thrown, so call sites stay `try`-free;
+/// tests of the init's errors call `MCPRequestHandler(...)` directly.
 func makeExtendedHandler(
     nonce: String,
     tools: [MCPTool]? = nil,
     resources: MCPResourceProvider? = nil,
     skills: [MCPSkill]? = nil,
     directoryRead: Bool = false,
-    pageSize: Int = MCPRequestHandler.defaultPageSize
+    pageSize: Int = MCPRequestHandler.defaultPageSize,
+    sourceLocation: SourceLocation = #_sourceLocation
 ) -> MCPRequestHandler {
-    MCPRequestHandler(
-        serverName: "srv-\(nonce)",
-        serverVersion: "v-\(nonce)",
-        instructions: "ins-\(nonce)",
-        tools: tools ?? [echoTool(nonce: nonce)],
-        resources: resources,
-        skills: skills,
-        skillsDirectoryRead: directoryRead,
-        pageSize: pageSize
-    )
+    do {
+        return try MCPRequestHandler(
+            serverName: "srv-\(nonce)",
+            serverVersion: "v-\(nonce)",
+            instructions: "ins-\(nonce)",
+            tools: tools ?? [echoTool(nonce: nonce)],
+            resources: resources,
+            skills: skills,
+            skillsDirectoryRead: directoryRead,
+            pageSize: pageSize
+        )
+    } catch {
+        Issue.record(error, "handler init failed", sourceLocation: sourceLocation)
+        return makeHandler(nonce: nonce, tools: tools)
+    }
 }
 
 /// A provider of `count` resources `mem://<nonce>/r<i>`: even ones text, odd ones binary.

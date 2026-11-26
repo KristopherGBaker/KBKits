@@ -30,12 +30,14 @@ public final class MCPRequestHandler: Sendable {
     /// Tools are listed in the order given. When two share a name, the first one handles calls.
     public convenience init(serverName: String, serverVersion: String, instructions: String, tools: [MCPTool]) {
         self.init(
-            serverName: serverName,
+            checkedServerName: serverName,
             serverVersion: serverVersion,
             instructions: instructions,
             tools: tools,
             resources: nil,
-            skills: nil
+            skills: nil,
+            skillsDirectoryRead: false,
+            pageSize: Self.defaultPageSize
         )
     }
 
@@ -51,7 +53,11 @@ public final class MCPRequestHandler: Sendable {
     ///   It has no effect without `skills`.
     /// - `pageSize`: the most items one page of `resources/list`, `skills/list` or
     ///   `resources/directory/read` carries, clamped to `1...maxPageSize`.
-    public init(
+    ///
+    /// Throws `MCPSkillError` when the skills do not form one consistent tree: a path that is a file
+    /// in one skill and a directory in another (a nested skill's root included), or one URI given
+    /// different bytes by two skills (an enclosing skill and a skill nested in it).
+    public convenience init(
         serverName: String,
         serverVersion: String,
         instructions: String,
@@ -60,6 +66,31 @@ public final class MCPRequestHandler: Sendable {
         skills: [MCPSkill]? = nil,
         skillsDirectoryRead: Bool = false,
         pageSize: Int = MCPRequestHandler.defaultPageSize
+    ) throws {
+        var seenPaths = Set<String>()
+        let served = skills.map { $0.filter { seenPaths.insert($0.path).inserted } }
+        try Self.checkTree(of: served ?? [])
+        self.init(
+            checkedServerName: serverName,
+            serverVersion: serverVersion,
+            instructions: instructions,
+            tools: tools,
+            resources: resources,
+            skills: served,
+            skillsDirectoryRead: skillsDirectoryRead,
+            pageSize: pageSize
+        )
+    }
+
+    private init(
+        checkedServerName serverName: String,
+        serverVersion: String,
+        instructions: String,
+        tools: [MCPTool],
+        resources: MCPResourceProvider?,
+        skills: [MCPSkill]?,
+        skillsDirectoryRead: Bool,
+        pageSize: Int
     ) {
         self.serverName = serverName
         self.serverVersion = serverVersion
@@ -67,8 +98,7 @@ public final class MCPRequestHandler: Sendable {
         self.orderedTools = tools
         self.tools = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         self.resourceProvider = resources
-        var seenPaths = Set<String>()
-        self.skills = skills.map { $0.filter { seenPaths.insert($0.path).inserted } }
+        self.skills = skills
         self.directoryRead = skills != nil && skillsDirectoryRead
         self.pageSize = min(max(1, pageSize), Self.maxPageSize)
     }

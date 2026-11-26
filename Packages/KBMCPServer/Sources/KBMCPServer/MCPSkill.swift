@@ -86,10 +86,18 @@ public struct MCPSkill: Sendable {
         for relative in files.keys where !Self.isValidRelativePath(relative) {
             throw MCPSkillError("Skill '\(path)' has an invalid file path '\(relative)'.")
         }
+        // A path is a file or a directory, never both: no file may sit below another file.
+        for relative in files.keys {
+            if let file = Self.pathAndAncestors(relative.split(separator: "/").dropLast()).first(where: { files[$0] != nil }) {
+                throw MCPSkillError("Skill '\(path)' has '\(file)' as both a file and a directory (it holds '\(relative)').")
+            }
+        }
         for directory in directories {
-            let ancestors = Self.pathAndAncestors(directory.split(separator: "/"))
-            guard Self.isValidRelativePath(directory), !ancestors.contains(where: { files[$0] != nil }) else {
+            guard Self.isValidRelativePath(directory) else {
                 throw MCPSkillError("Skill '\(path)' has an invalid directory '\(directory)'.")
+            }
+            if let file = Self.pathAndAncestors(directory.split(separator: "/")).first(where: { files[$0] != nil }) {
+                throw MCPSkillError("Skill '\(path)' has '\(file)' as both a file and a directory ('\(directory)').")
             }
         }
         let ordered = files.keys.sorted { lhs, rhs in
@@ -171,13 +179,17 @@ public struct MCPSkill: Sendable {
     // MARK: - Files
 
     /// The skill's current files in order, `SKILL.md` first. A dynamic skill's invalid paths are
-    /// dropped.
+    /// dropped, and so is any file below another file: the file wins, so no path is both.
     func currentFiles() async throws -> [(relativePath: String, data: Data)] {
         switch content {
         case .files(let files, _):
             return files.map { ($0.relativePath, $0.data) }
         case .dynamic(let generate):
-            let files = try await generate().filter { Self.isValidRelativePath($0.key) }
+            let generated = try await generate()
+            let files = generated.filter { file in
+                Self.isValidRelativePath(file.key)
+                    && !Self.pathAndAncestors(file.key.split(separator: "/").dropLast()).contains { generated[$0] != nil }
+            }
             return files.sorted { lhs, rhs in
                 if lhs.key == "SKILL.md" || rhs.key == "SKILL.md" { return lhs.key == "SKILL.md" && rhs.key != "SKILL.md" }
                 return lhs.key < rhs.key
@@ -186,11 +198,14 @@ public struct MCPSkill: Sendable {
     }
 
     /// The `skills/list` and `skills/get` entry.
-    var entry: MCPValue {
+    var entry: MCPValue { entry(including: { _ in true }) }
+
+    /// The entry with only the files `including` accepts (by relative path) in its manifest.
+    func entry(including: (String) -> Bool) -> MCPValue {
         let resources: MCPValue
         switch content {
         case .files(let files, _):
-            resources = .array(files.map { file in
+            resources = .array(files.filter { including($0.relativePath) }.map { file in
                 [
                     "uri": .string(uri(forRelativePath: file.relativePath)),
                     "digest": .string(file.digest),
