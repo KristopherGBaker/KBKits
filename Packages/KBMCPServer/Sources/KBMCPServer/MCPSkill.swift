@@ -33,8 +33,9 @@ public struct MCPSkill: Sendable {
     let content: Content
 
     enum Content: Sendable {
-        /// A snapshot, `SKILL.md` first and then by path, with digests computed once.
-        case files([File])
+        /// A snapshot, `SKILL.md` first and then by path, with digests computed once, and the
+        /// directories declared besides those that hold a file (empty ones included).
+        case files([File], directories: Set<String>)
         /// Generated on each read; the entry carries `"resources": "dynamic"`.
         case dynamic(@Sendable () async throws -> [String: Data])
     }
@@ -49,10 +50,12 @@ public struct MCPSkill: Sendable {
     public var name: String { frontmatter["name"]?.stringValue ?? "" }
     /// `frontmatter.description`.
     public var description: String { frontmatter["description"]?.stringValue ?? "" }
-    /// `skill://<path>/SKILL.md`, the skill's URI.
-    public var uri: String { "skill://\(path)/SKILL.md" }
-    /// `skill://<path>`, the skill's root directory (no trailing slash).
-    public var rootURI: String { "skill://\(path)" }
+    /// `path`'s segments, unencoded.
+    var pathSegments: [String] { path.split(separator: "/").map(String.init) }
+    /// `skill://<path>/SKILL.md`, the skill's URI, each segment percent-encoded (RFC 3986).
+    public var uri: String { SkillURI.make(pathSegments + ["SKILL.md"]) }
+    /// `skill://<path>`, the skill's root directory (no trailing slash), each segment percent-encoded.
+    public var rootURI: String { SkillURI.make(pathSegments) }
     /// True for a skill whose content is generated at read time.
     public var isDynamic: Bool {
         if case .dynamic = content { return true }
@@ -60,8 +63,17 @@ public struct MCPSkill: Sendable {
     }
 
     /// A skill from in-memory files, keyed by path relative to the skill root (`SKILL.md`,
-    /// `references/GUIDE.md`). The files are a snapshot: digests are computed here.
-    public init(path: String, frontmatter: MCPValue, files: [String: Data], listed: Bool = true) throws {
+    /// `references/GUIDE.md`). The files are a snapshot: digests are computed here. `directories`
+    /// names directories that exist besides those holding a file, so an empty one (`templates`) is
+    /// still listed by `resources/directory/read`; each must be a valid relative path that is not a
+    /// file and has no file as an ancestor.
+    public init(
+        path: String,
+        frontmatter: MCPValue,
+        files: [String: Data],
+        directories: [String] = [],
+        listed: Bool = true
+    ) throws {
         try Self.validate(path: path, frontmatter: frontmatter)
         guard files["SKILL.md"] != nil else { throw MCPSkillError("Skill '\(path)' has no SKILL.md.") }
         guard files.count <= Self.maxFiles else {
@@ -74,6 +86,12 @@ public struct MCPSkill: Sendable {
         for relative in files.keys where !Self.isValidRelativePath(relative) {
             throw MCPSkillError("Skill '\(path)' has an invalid file path '\(relative)'.")
         }
+        for directory in directories {
+            let ancestors = Self.pathAndAncestors(directory.split(separator: "/"))
+            guard Self.isValidRelativePath(directory), !ancestors.contains(where: { files[$0] != nil }) else {
+                throw MCPSkillError("Skill '\(path)' has an invalid directory '\(directory)'.")
+            }
+        }
         let ordered = files.keys.sorted { lhs, rhs in
             if lhs == "SKILL.md" || rhs == "SKILL.md" { return lhs == "SKILL.md" && rhs != "SKILL.md" }
             return lhs < rhs
@@ -84,14 +102,15 @@ public struct MCPSkill: Sendable {
         self.content = .files(ordered.map { relative in
             let data = files[relative] ?? Data()
             return File(relativePath: relative, data: data, digest: Self.digest(of: data))
-        })
+        }, directories: Set(directories))
     }
 
     /// A skill read from a directory on disk, once, here. Every regular file below `directory` is
     /// a file of the skill, hidden ones (`.support.md`, `.config/…`) included, at its path relative
-    /// to the directory. A symbolic link is followed only when everything it resolves to stays inside
-    /// the directory and ends at a regular file (served at the link's own path); a link that leads
-    /// outside, or to anything but a regular file, is left out. Linked directories are not descended.
+    /// to the directory, and every real subdirectory, empty ones included, is a directory of it. A
+    /// symbolic link is followed only when everything it resolves to stays inside the directory and
+    /// ends at a regular file (served at the link's own path); a link that leads outside, or to
+    /// anything but a regular file, is left out. Linked directories are neither listed nor descended.
     public init(path: String, frontmatter: MCPValue, directory: URL, listed: Bool = true) throws {
         let manager = FileManager.default
         guard let root = Self.canonicalPath(directory.path),
@@ -102,13 +121,23 @@ public struct MCPSkill: Sendable {
         }
         let prefix = root.hasSuffix("/") ? root : root + "/"
         var files: [String: Data] = [:]
+        var directories: [String] = []
         while let relative = enumerator.nextObject() as? String {
-            guard let resolved = Self.canonicalPath(prefix + relative), resolved.hasPrefix(prefix),
+            let full = prefix + relative
+            // Only the final component may be a link: nothing is taken from inside a linked directory.
+            let parent = (full as NSString).deletingLastPathComponent
+            guard Self.canonicalPath(parent) == parent else { continue }
+            // `attributesOfItem` does not follow a final symbolic link, so a linked directory is a link here.
+            if (try? manager.attributesOfItem(atPath: full)[.type] as? FileAttributeType) == .typeDirectory {
+                directories.append(relative)
+                continue
+            }
+            guard let resolved = Self.canonicalPath(full), resolved.hasPrefix(prefix),
                   (try? manager.attributesOfItem(atPath: resolved)[.type] as? FileAttributeType) == .typeRegular
             else { continue }
             files[relative] = try Data(contentsOf: URL(fileURLWithPath: resolved))
         }
-        try self.init(path: path, frontmatter: frontmatter, files: files, listed: listed)
+        try self.init(path: path, frontmatter: frontmatter, files: files, directories: directories, listed: listed)
     }
 
     /// The path with every symbolic link, `.` and `..` resolved (`realpath(3)`), or nil when it
@@ -145,7 +174,7 @@ public struct MCPSkill: Sendable {
     /// dropped.
     func currentFiles() async throws -> [(relativePath: String, data: Data)] {
         switch content {
-        case .files(let files):
+        case .files(let files, _):
             return files.map { ($0.relativePath, $0.data) }
         case .dynamic(let generate):
             let files = try await generate().filter { Self.isValidRelativePath($0.key) }
@@ -160,10 +189,10 @@ public struct MCPSkill: Sendable {
     var entry: MCPValue {
         let resources: MCPValue
         switch content {
-        case .files(let files):
+        case .files(let files, _):
             resources = .array(files.map { file in
                 [
-                    "uri": .string(fileURI(file.relativePath)),
+                    "uri": .string(uri(forRelativePath: file.relativePath)),
                     "digest": .string(file.digest),
                     "size": .number(Double(file.data.count))
                 ]
@@ -174,7 +203,30 @@ public struct MCPSkill: Sendable {
         return ["uri": .string(uri), "frontmatter": frontmatter, "resources": resources]
     }
 
-    func fileURI(_ relativePath: String) -> String { "\(rootURI)/\(relativePath)" }
+    /// The `skill://` URI of a file or directory at `relativePath` below the root, every segment
+    /// percent-encoded.
+    func uri(forRelativePath relativePath: String) -> String {
+        SkillURI.make(pathSegments + relativePath.split(separator: "/").map(String.init))
+    }
+
+    /// Every directory below the root, as relative paths: the declared ones (empty ones included)
+    /// and every ancestor of a file.
+    func directories(holding files: [(relativePath: String, data: Data)]) -> Set<String> {
+        var result: Set<String> = []
+        if case .files(_, let declared) = content {
+            for directory in declared { result.formUnion(Self.pathAndAncestors(directory.split(separator: "/"))) }
+        }
+        for file in files {
+            result.formUnion(Self.pathAndAncestors(file.relativePath.split(separator: "/").dropLast()))
+        }
+        return result
+    }
+
+    /// `a/b/c` → `a`, `a/b`, `a/b/c`.
+    private static func pathAndAncestors(_ segments: some Collection<Substring>) -> [String] {
+        let segments = Array(segments)
+        return segments.indices.map { segments[...$0].joined(separator: "/") }
+    }
 
     // MARK: - Rules
 
@@ -252,5 +304,37 @@ public struct MCPSkill: Sendable {
     static func isTextual(_ mimeType: String) -> Bool {
         mimeType.hasPrefix("text/") || ["application/json", "application/yaml", "application/xml", "image/svg+xml"]
             .contains(mimeType)
+    }
+}
+
+/// `skill://` URIs built from and parsed into unencoded path segments.
+///
+/// Every segment is percent-encoded per RFC 3986: anything outside the unreserved set
+/// (`A-Z a-z 0-9 - . _ ~`) becomes `%XX` over its UTF-8 bytes, so a space, `#`, `?`, `%` or a
+/// non-ASCII name still yields a valid URI. Parsing decodes the same way, so every URI the server
+/// publishes reads back.
+enum SkillURI {
+    static let scheme = "skill://"
+    private static let unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    static func make(_ segments: [String]) -> String {
+        scheme + segments.map { $0.addingPercentEncoding(withAllowedCharacters: unreserved) ?? $0 }.joined(separator: "/")
+    }
+
+    /// The decoded segments of a `skill://` URI, or nil when it is not one or any segment is empty,
+    /// `.` or `..` after decoding, decodes to something holding `/`, or is not valid percent-encoded
+    /// UTF-8.
+    static func segments(of uri: String) -> [String]? {
+        guard uri.hasPrefix(scheme) else { return nil }
+        var segments: [String] = []
+        for raw in uri.dropFirst(scheme.count).split(separator: "/", omittingEmptySubsequences: false) {
+            guard let segment = String(raw).removingPercentEncoding,
+                  !segment.isEmpty, segment != ".", segment != "..", !segment.contains("/")
+            else { return nil }
+            segments.append(segment)
+        }
+        return segments
     }
 }

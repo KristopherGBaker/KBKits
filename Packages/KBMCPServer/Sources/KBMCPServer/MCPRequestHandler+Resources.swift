@@ -69,7 +69,9 @@ extension MCPRequestHandler {
         }
         var seen = Set<String>()
         let provided = try await resourceProvider?.list() ?? []
-        let resources = (provided.filter { !owned.contains($0.uri) } + skillFiles).filter { seen.insert($0.uri).inserted }
+        // A provider URI is compared in its canonical encoding, as a read would resolve it.
+        let isOwned = { (uri: String) in owned.contains(uri) || SkillURI.segments(of: uri).map { owned.contains(SkillURI.make($0)) } == true }
+        let resources = (provided.filter { !isOwned($0.uri) } + skillFiles).filter { seen.insert($0.uri).inserted }
         return try page(resources.map(\.wireValue), params: params, key: "resources")
     }
 
@@ -77,10 +79,12 @@ extension MCPRequestHandler {
     /// digest and size; any other URI goes to the provider.
     private func readResource(params: MCPValue) async throws -> MCPValue {
         let uri = try requiredURI(params)
-        for skill in servedSkills where uri.hasPrefix(skill.rootURI + "/") {
-            let relative = String(uri.dropFirst(skill.rootURI.count + 1))
-            guard let file = try await skill.currentFiles().first(where: { $0.relativePath == relative }) else { continue }
-            return ["contents": [contents(of: file, uri: uri)]]
+        if let segments = SkillURI.segments(of: uri) {
+            for skill in servedSkills {
+                guard let relative = Self.relativePath(of: segments, below: skill), !relative.isEmpty else { continue }
+                guard let file = try await skill.currentFiles().first(where: { $0.relativePath == relative }) else { continue }
+                return ["contents": [contents(of: file, uri: skill.uri(forRelativePath: file.relativePath))]]
+            }
         }
         if let contents = try await resourceProvider?.read(uri) {
             return ["contents": [contents.wireValue]]
@@ -94,33 +98,35 @@ extension MCPRequestHandler {
 
     private func getSkill(params: MCPValue) throws -> MCPValue {
         let uri = try requiredURI(params)
-        guard let skill = servedSkills.first(where: { $0.uri == uri }) else {
+        let segments = SkillURI.segments(of: uri)
+        guard let skill = servedSkills.first(where: { segments == $0.pathSegments + ["SKILL.md"] }) else {
             throw RPCError.invalidParams("Skill not found", uri: .string(uri))
         }
         return ["skill": skill.entry]
     }
 
     /// The direct children of a directory at or below a skill's root, merged across every served
-    /// skill that contains it (an enclosing skill and the skills nested in it share directories).
+    /// skill that contains it (an enclosing skill and the skills nested in it share directories). An
+    /// empty directory answers an empty `resources` array.
     private func readDirectory(params: MCPValue) async throws -> MCPValue {
         let uri = try requiredURI(params)
         var children: [String: MCPResource] = [:]
         var isDirectory = false
-        for skill in servedSkills where uri == skill.rootURI || uri.hasPrefix(skill.rootURI + "/") {
-            let prefix = uri == skill.rootURI ? "" : String(uri.dropFirst(skill.rootURI.count + 1)) + "/"
-            if prefix.isEmpty { isDirectory = true }
-            for file in try await skill.currentFiles() where file.relativePath.hasPrefix(prefix) {
-                isDirectory = true
-                let rest = file.relativePath.dropFirst(prefix.count)
-                if let slash = rest.firstIndex(of: "/") {
-                    let name = String(rest[..<slash])
-                    let child = "\(uri)/\(name)"
-                    children[child] = children[child]
-                        ?? MCPResource(uri: child, name: name, mimeType: Self.directoryMimeType)
-                } else {
-                    let resource = resource(for: file, of: skill)
-                    children[resource.uri] = children[resource.uri] ?? resource
-                }
+        for skill in servedSkills {
+            guard let segments = SkillURI.segments(of: uri),
+                  let directory = Self.relativePath(of: segments, below: skill) else { continue }
+            let files = try await skill.currentFiles()
+            let directories = skill.directories(holding: files)
+            guard directory.isEmpty || directories.contains(directory) else { continue }
+            isDirectory = true
+            for child in directories where Self.parent(of: child) == directory {
+                let childURI = skill.uri(forRelativePath: child)
+                let name = child.split(separator: "/").last.map(String.init) ?? child
+                children[childURI] = children[childURI] ?? MCPResource(uri: childURI, name: name, mimeType: Self.directoryMimeType)
+            }
+            for file in files where Self.parent(of: file.relativePath) == directory {
+                let resource = resource(for: file, of: skill)
+                children[resource.uri] = children[resource.uri] ?? resource
             }
         }
         guard isDirectory else { throw RPCError.invalidParams("Directory not found", uri: .string(uri)) }
@@ -132,6 +138,19 @@ extension MCPRequestHandler {
 
     private var servedSkills: [MCPSkill] { skills ?? [] }
 
+    /// The `/`-joined path of `segments` below `skill`'s root (empty for the root itself), or nil
+    /// when the segments are not at or below it.
+    private static func relativePath(of segments: [String], below skill: MCPSkill) -> String? {
+        let root = skill.pathSegments
+        guard segments.count >= root.count, Array(segments.prefix(root.count)) == root else { return nil }
+        return segments.dropFirst(root.count).joined(separator: "/")
+    }
+
+    /// The directory holding `relativePath` (empty for the root).
+    private static func parent(of relativePath: String) -> String {
+        relativePath.lastIndex(of: "/").map { String(relativePath[..<$0]) } ?? ""
+    }
+
     private func requiredURI(_ params: MCPValue) throws -> String {
         guard let uri = params["uri"]?.stringValue else {
             throw RPCError.invalidParams("Missing or invalid 'uri'", uri: params["uri"] ?? .null)
@@ -142,7 +161,7 @@ extension MCPRequestHandler {
     /// A skill file's `Resource`. A `SKILL.md` that is some served skill's own carries that skill's
     /// `name` and `description`, whichever skill's files it was reached through.
     private func resource(for file: (relativePath: String, data: Data), of skill: MCPSkill) -> MCPResource {
-        let uri = skill.fileURI(file.relativePath)
+        let uri = skill.uri(forRelativePath: file.relativePath)
         let mimeType = MCPSkill.mimeType(for: file.relativePath)
         if let owner = servedSkills.first(where: { $0.uri == uri }) {
             return MCPResource(

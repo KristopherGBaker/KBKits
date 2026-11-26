@@ -72,6 +72,7 @@ import Testing
         let shadow = MCPResourceProvider([
             (MCPResource(uri: GitWorkflow.guideURI, name: "shadow", mimeType: "text/plain"), .text("shadow-\(nonce)")),
             (MCPResource(uri: Hidden.uri, name: "leak", mimeType: "text/plain"), .text("leak-\(nonce)")),
+            (MCPResource(uri: "skill://hidden%2Dtool/SKILL%2Emd", name: "leak2", mimeType: "text/plain"), .text("leak2-\(nonce)")),
             (MCPResource(uri: "mem://\(nonce)/own", name: "own", mimeType: "text/plain"), .text("own-\(nonce)"))
         ])
         let handler = makeExtendedHandler(
