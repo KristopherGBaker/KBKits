@@ -144,9 +144,19 @@ out. A nested skill (a `SKILL.md` below another skill's root) is registered as a
 and frontmatter; its files are also files of the enclosing skill, so give both the same bytes.
 
 `MCPSkill(path:frontmatter:directory:)` reads the directory once, at registration. Every regular file is a file of the
-skill, hidden ones (`.support.md`, `.config/settings.json`) included. A symbolic link is followed only when it resolves
-to a regular file inside the directory, and is then served at the link's own path. A link that leads outside the
-directory, is broken, or points at anything but a regular file is left out, and linked directories are not entered.
+skill, hidden ones (`.support.md`, `.config/settings.json`) included, and every real subdirectory, empty ones included,
+is one of its directories. A symbolic link is followed only when it resolves to a regular file inside the directory,
+and is then served at the link's own path. A link that leads outside the directory, is broken, or points at anything
+but a regular file is left out, and linked directories are neither listed nor entered. An in-memory skill names its
+empty directories with `directories:` (`MCPSkill(path:frontmatter:files:directories:)`).
+
+Every `skill://` URI the server publishes (entry `uri`s, manifest `resources`, `resources/list`, directory entries) is
+percent-encoded segment by segment per RFC 3986: anything outside `A-Z a-z 0-9 - . _ ~` becomes `%XX` over its UTF-8
+bytes. So `references/space name.md` under `acme corp/café/enc` is
+`skill://acme%20corp/caf%C3%A9/enc/references/space%20name.md`, and `#`, `?` and `%` become `%23`, `%3F` and `%25`. A
+skill whose names need no encoding keeps its plain URIs. Requests are decoded the same way, so every published URI
+reads back. A URI with an empty, `.` or `..` segment after decoding, an encoded `/`, or invalid percent-encoding is
+`-32602`.
 
 ### Over stdio
 
@@ -246,8 +256,8 @@ use would work, but only if every call site did it. A distinct name removes the 
   `{uri, digest: "sha256:<64 lowercase hex>", size}`, or is the string `"dynamic"`. A nested skill has its own flat
   entry, and its files are also in the enclosing skill's `resources`.
 - `resources/directory/read` lists a skill directory's direct children (`skill://<path>` or below, no trailing slash):
-  files as their `resources/list` entries and subdirectories as `mimeType: "inode/directory"`. A file or unknown URI is
-  `-32602`.
+  files as their `resources/list` entries and subdirectories as `mimeType: "inode/directory"`. An empty directory is
+  listed by its parent and answers `{"resources": []}`. A file or unknown URI is `-32602`.
 - A message with no `id` (or `id: null`) is a notification, and one with no `method` is a client response. Neither gets
   a reply; over HTTP that is `202 Accepted` with an empty body. A batch answers only its requests, in order.
 - A tool that throws produces a result with `isError: true`, not a JSON-RPC error, so the model reads the message and
