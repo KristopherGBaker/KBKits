@@ -143,6 +143,11 @@ that already know its URI: `skills/get` and `resources/read` answer for it, `ski
 out. A nested skill (a `SKILL.md` below another skill's root) is registered as a skill of its own, with its own path
 and frontmatter; its files are also files of the enclosing skill, so give both the same bytes.
 
+`MCPSkill(path:frontmatter:directory:)` reads the directory once, at registration. Every regular file is a file of the
+skill, hidden ones (`.support.md`, `.config/settings.json`) included. A symbolic link is followed only when it resolves
+to a regular file inside the directory, and is then served at the link's own path. A link that leads outside the
+directory, is broken, or points at anything but a regular file is left out, and linked directories are not entered.
+
 ### Over stdio
 
 A command-line tool can serve the same handler over stdio instead, for clients that launch the server as a subprocess
@@ -166,7 +171,8 @@ parameter defaults to `MCPHTTPServer.defaultConnectionTimeout` (30 seconds).
 - `MCPRequestHandler`: the transport-independent core. `handle(body:)` takes one request body and returns the reply
   bytes, or nil when nothing needs an answer. `supportedProtocolVersions` lists the protocol versions it speaks. The
   four-argument initializer serves tools only; the full one adds `resources:`, `skills:`, `skillsDirectoryRead:` and
-  `pageSize:` (the most items on one page of a paginated list, `defaultPageSize` = 100).
+  `pageSize:` (the most items on one page of a paginated list, `defaultPageSize` = 100, clamped to
+  `1...maxPageSize`, which is 10,000).
 - `MCPTool`: a name, title, description, `inputSchema`, `readOnly` and `destructive` flags (both default to false), and
   an async throwing handler. Built with `handler:`, it maps arguments to one `MCPValue`; built with `content:`, to
   `[MCPContent]`. Both forms expose `handler` (an `MCPValue`; for a content tool, the blocks' wire form) and
@@ -221,12 +227,17 @@ use would work, but only if every call site did it. A distinct name removes the 
   `ttlMs` or `cacheScope`, and no `resultType` (the specification's examples carry `"resultType": "complete"` because
   they are written for `2026-07-28`; a client reads its absence as `complete`).
 - Pagination: `resources/list`, `skills/list` and `resources/directory/read` return at most `pageSize` items and a
-  `nextCursor` when more remain; the last page has none. A cursor the handler did not issue is `-32602`. A skill entry
-  is never split across pages.
+  `nextCursor` when more remain; the last page has none. A cursor the handler did not issue (malformed, not a string,
+  or out of range) is `-32602`; an absent, null or empty cursor is the first page. A skill entry is never split across
+  pages.
 - `resources/read` returns one `contents` item, `{uri, mimeType, text}` or `{uri, mimeType, blob}` (base64). A skill
-  file is text when its type is textual (`SKILL.md` is `text/markdown`) and its bytes are UTF-8, and a blob otherwise.
-  An unknown URI is `-32602 Resource not found` with `data.uri`; a missing or non-string `uri` is `-32602` too. A
-  provider or dynamic skill that throws is `-32603`. The provider is asked first, then the skills.
+  file's content is always exactly its bytes, so its size and SHA-256 match the manifest: it is text when its type is
+  textual (`SKILL.md` is `text/markdown`) and the text's UTF-8 is byte for byte the file (a byte-order mark kept), and a
+  blob otherwise. An unknown URI is `-32602 Resource not found` with `data.uri`; a missing or non-string `uri` is
+  `-32602` too. A provider or dynamic skill that throws is `-32603`.
+- A skill always wins for its own files. A URI that is a file of a served skill, listed or not, is read from the skill
+  even when the provider also claims it, and the provider's entry for it is left out of `resources/list`. Any other URI,
+  `skill://` ones included, goes to the provider.
 - `resources/list` lists the provider's resources, then every listed skill's files, each URI once. A skill's
   `SKILL.md` resource carries the frontmatter's `name` and `description`.
 - `skills/list` answers `{"skills": [entry, …]}` for every listed skill, and `skills/get` answers `{"skill": entry}` for
