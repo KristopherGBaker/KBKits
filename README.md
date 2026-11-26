@@ -23,7 +23,7 @@ built and linked.
 | `KBLLMApple` | Apple's on-device Foundation Models. |
 | `KBLLMURLSession` | The live `URLSession` transport the network adapters run over, and the credential stores (the environment, the Keychain). |
 | `KBLLMTesting` | Offline fakes for tests. |
-| `KBMCPServer` | Host a tool-only MCP server from an app, over loopback Streamable HTTP or stdio, so a local agent such as Claude Code can call into it. No dependencies. |
+| `KBMCPServer` | Host an MCP server from an app (tools with text and image results, resources, and skills over the MCP Skills extension), over loopback Streamable HTTP or stdio, so a local agent such as Claude Code can call into it. No dependencies. |
 
 **Markdown**
 

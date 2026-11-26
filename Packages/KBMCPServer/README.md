@@ -1,15 +1,17 @@
 # KBMCPServer
 
-KBMCPServer lets an app host a tool-only MCP (Model Context Protocol) server, so a local agent such as Claude Code can
-call into it. It has five parts: a JSON-RPC 2.0 core, closure-based tools, a loopback Streamable HTTP transport on
-`NWListener`, a stdio transport for command-line servers, and a lifecycle controller that persists nothing.
+KBMCPServer lets an app host an MCP (Model Context Protocol) server, so a local agent such as Claude Code can call
+into it. It has six parts: a JSON-RPC 2.0 core, closure-based tools (answering with text or images), optional
+resources and skills (the MCP Skills extension), a loopback Streamable HTTP transport on `NWListener`, a stdio
+transport for command-line servers, and a lifecycle controller that persists nothing.
 
 It was extracted from Aside's MCPServerKit, with the app-specific tools left behind.
 
-**What it is not.** It is not an MCP client. It has no SSE stream, no `GET` stream, no sessions, and no resources or
-prompts: only tools, answered with one JSON response per `POST`. It has no persistence: the app supplies the port, the
-token and the enabled flag, and stores whatever changes. It is not portable to Android, because it uses Network,
-Security and os. It is not a general HTTP server either; it answers exactly one route.
+**What it is not.** It is not an MCP client. It has no SSE stream, no `GET` stream, no sessions, no prompts, no
+resource templates and no resource subscriptions; every request is answered with one JSON response per `POST`. It has
+no persistence: the app supplies the port, the token and the enabled flag, and stores whatever changes. It does not
+parse YAML: a skill's frontmatter is handed to it already parsed. It is not portable to Android, because it uses
+Network, Security, CryptoKit and os. It is not a general HTTP server either; it answers exactly one route.
 
 ## Install
 
@@ -26,7 +28,7 @@ targets: [
 ]
 ```
 
-It needs nothing outside the SDK: Foundation, Network, Security, Observation, Synchronization and os.
+It needs nothing outside the SDK: Foundation, Network, Security, CryptoKit, Observation, Synchronization and os.
 
 ## Quick start
 
@@ -71,6 +73,76 @@ Register the server with Claude Code by printing `controller.claudeCodeCommand(n
 claude mcp add --transport http myapp http://127.0.0.1:47821/mcp --header "Authorization: Bearer <token>"
 ```
 
+### Images in tool results
+
+A tool built with `content:` answers with content blocks instead of one value. Text and images can be mixed:
+
+```swift
+let snapshot = MCPTool(
+    name: "snapshot",
+    title: "Snapshot",
+    description: "Renders the current page as a PNG.",
+    inputSchema: ["type": "object"],
+    readOnly: true
+) { _ in
+    [.text("The current page:"), .image(data: try renderPNG(), mimeType: "image/png")]
+}
+```
+
+The image goes on the wire as `{"type":"image","data":<base64>,"mimeType":"image/png"}`. A tool built with `handler:`
+answers exactly as it always has, with one text block.
+
+### Resources
+
+Pass an `MCPResourceProvider` to serve `resources/list` and `resources/read`. The fixed-set initializer takes each
+resource with its text or binary body; `init(list:read:)` takes closures instead, for resources produced on demand:
+
+```swift
+let resources = MCPResourceProvider([
+    (MCPResource(uri: "myapp://library/index", name: "index", mimeType: "text/markdown"), .text("# Library\n")),
+    (MCPResource(uri: "myapp://library/cover", name: "cover", mimeType: "image/png"), .blob(coverPNG))
+])
+```
+
+### Serving a skill
+
+Skills are served over the MCP Skills extension (SEP-2640). Each skill's files become resources under
+`skill://<path>/<file>`, and the handler answers `skills/list` and `skills/get` with each skill's frontmatter and the
+SHA-256 digest and size of every file:
+
+```swift
+let gitWorkflow = try MCPSkill(
+    path: "git-workflow",                       // → skill://git-workflow/SKILL.md
+    frontmatter: [                              // the SKILL.md frontmatter, already parsed
+        "name": "git-workflow",
+        "description": "Follow the team Git conventions for branches and commits.",
+        "license": "Apache-2.0"
+    ],
+    directory: Bundle.main.url(forResource: "git-workflow", withExtension: nil)!
+)
+
+let handler = MCPRequestHandler(
+    serverName: "myapp",
+    serverVersion: "1.0.0",
+    instructions: "Load skill://git-workflow/SKILL.md before touching the repository.",
+    tools: [echo],
+    resources: resources,                       // optional; may be nil
+    skills: [gitWorkflow],
+    skillsDirectoryRead: true                   // also serve resources/directory/read
+)
+```
+
+The library does not parse YAML. The `frontmatter` you pass must be identical in content to the frontmatter the
+`SKILL.md` begins with, every field included: it is published verbatim, and hosts compare it with the file field by
+field and refuse the skill on any difference.
+
+`MCPSkill(path:frontmatter:files:)` takes the files in memory instead (relative path to bytes), and
+`MCPSkill.dynamic(path:frontmatter:files:)` takes a closure that produces them on every read, for generated content;
+its entry carries `"resources": "dynamic"` instead of digests. Pass `listed: false` to serve a skill only to clients
+that already know its URI: `skills/get` and `resources/read` answer for it, `skills/list` and `resources/list` leave it
+out. A nested skill (a `SKILL.md` below another skill's root) is registered as a skill of its own, with its own path
+and frontmatter; its files are also files of the enclosing skill, so give both the same bytes.
+
 ### Over stdio
 
 A command-line tool can serve the same handler over stdio instead, for clients that launch the server as a subprocess
@@ -92,10 +164,25 @@ parameter defaults to `MCPHTTPServer.defaultConnectionTimeout` (30 seconds).
 ## Main types
 
 - `MCPRequestHandler`: the transport-independent core. `handle(body:)` takes one request body and returns the reply
-  bytes, or nil when nothing needs an answer. `supportedProtocolVersions` lists the protocol versions it speaks.
+  bytes, or nil when nothing needs an answer. `supportedProtocolVersions` lists the protocol versions it speaks. The
+  four-argument initializer serves tools only; the full one adds `resources:`, `skills:`, `skillsDirectoryRead:` and
+  `pageSize:` (the most items on one page of a paginated list, `defaultPageSize` = 100).
 - `MCPTool`: a name, title, description, `inputSchema`, `readOnly` and `destructive` flags (both default to false), and
-  an async throwing handler from arguments to a result. The flags become the `readOnlyHint`, `destructiveHint` and
-  `idempotentHint` annotations; `idempotentHint` follows `readOnly`, and `openWorldHint` is always false.
+  an async throwing handler. Built with `handler:`, it maps arguments to one `MCPValue`; built with `content:`, to
+  `[MCPContent]`. Both forms expose `handler` (an `MCPValue`; for a content tool, the blocks' wire form) and
+  `contentHandler` (the blocks; for a value tool, one text block). The flags become the `readOnlyHint`,
+  `destructiveHint` and `idempotentHint` annotations; `idempotentHint` follows `readOnly`, and `openWorldHint` is
+  always false.
+- `MCPContent`: one result block, `.text(String)` or `.image(data:mimeType:)` (raw bytes; base64 on the wire).
+- `MCPResourceProvider`: a server's own resources, as a fixed list of `(MCPResource, MCPResourceContents.Body)` or as
+  `list` and `read` closures. `read` returns nil for a URI it does not serve.
+- `MCPResource`: a `resources/list` entry (`uri`, `name`, and optional `title`, `description`, `mimeType`, `size`).
+- `MCPResourceContents`: what `resources/read` returns for a URI, a `mimeType` and a `.text` or `.blob` body.
+- `MCPSkill`: one skill: a `path`, its parsed `frontmatter`, its files (from memory, a directory, or a `dynamic`
+  closure) and whether it is `listed`. Registration throws `MCPSkillError` when the frontmatter is not an object or
+  lacks a string `name` or `description`, when `name` is not the final path segment or breaks the Agent Skills name
+  rule (1-64 characters of `a-z`, `0-9` and single inner hyphens), when there is no `SKILL.md`, or past SEP-2640's
+  limits of `maxFiles` (512) files and `maxTotalSize` (16,777,216) bytes.
 - `MCPArguments`: typed reads from a call's arguments that throw agent-readable errors, such as
   `Missing required string argument 'id'.` It has `string(_:)` (required and non-empty), `optionalString(_:)`,
   `optionalInt(_:)`, `optionalBool(_:)`, `optionalStringArray(_:)`, `uuid(_:)` and `optionalUUIDArray(_:)`.
@@ -118,20 +205,49 @@ use would work, but only if every call site did it. A distinct name removes the 
 
 ## Protocol
 
-- Methods: `initialize`, `ping`, `tools/list` and `tools/call`. Anything else is `-32601 Method not found: <method>`.
+- Methods: always `initialize`, `ping`, `tools/list`, `tools/call`; `resources/list` and `resources/read` with a
+  resource provider or skills; `skills/list` and `skills/get` with skills; `resources/directory/read` with skills and
+  `skillsDirectoryRead`. Anything else, a method the handler was not given what it needs for included, is
+  `-32601 Method not found: <method>`. There is no `resources/subscribe` and no `resources/templates/list`.
+- Capabilities: `tools` (`listChanged: false`) always; `resources` (`subscribe: false`, `listChanged: false`) with a
+  provider or skills; `extensions: {"io.modelcontextprotocol/skills": {}}` with skills, or
+  `{"directoryRead": true}` inside it with `skillsDirectoryRead`. A server with no provider and no skills declares
+  exactly what it always did.
 - Protocol versions, newest first: `2025-06-18`, `2025-03-26`, `2024-11-05`. `initialize` echoes a supported requested
-  version and otherwise answers `2025-06-18`.
+  version and otherwise answers `2025-06-18`. The Skills extension needs no newer version: SEP-2133 lets a server on an
+  initialization-based version (`2025-11-25` and earlier) declare extensions in `initialize`'s
+  `capabilities.extensions`, and SEP-2640 depends only on base resources. `2026-07-28` is not spoken: there is no
+  `server/discover`, no per-request `_meta` version and capabilities, no `Mcp-Method` or `Mcp-Name` header, no
+  `ttlMs` or `cacheScope`, and no `resultType` (the specification's examples carry `"resultType": "complete"` because
+  they are written for `2026-07-28`; a client reads its absence as `complete`).
+- Pagination: `resources/list`, `skills/list` and `resources/directory/read` return at most `pageSize` items and a
+  `nextCursor` when more remain; the last page has none. A cursor the handler did not issue is `-32602`. A skill entry
+  is never split across pages.
+- `resources/read` returns one `contents` item, `{uri, mimeType, text}` or `{uri, mimeType, blob}` (base64). A skill
+  file is text when its type is textual (`SKILL.md` is `text/markdown`) and its bytes are UTF-8, and a blob otherwise.
+  An unknown URI is `-32602 Resource not found` with `data.uri`; a missing or non-string `uri` is `-32602` too. A
+  provider or dynamic skill that throws is `-32603`. The provider is asked first, then the skills.
+- `resources/list` lists the provider's resources, then every listed skill's files, each URI once. A skill's
+  `SKILL.md` resource carries the frontmatter's `name` and `description`.
+- `skills/list` answers `{"skills": [entry, …]}` for every listed skill, and `skills/get` answers `{"skill": entry}` for
+  any served skill, listed or not, given its `SKILL.md` URI (anything else is `-32602`). An entry is
+  `{uri, frontmatter, resources}`: `resources` lists every file once, `SKILL.md` included, as
+  `{uri, digest: "sha256:<64 lowercase hex>", size}`, or is the string `"dynamic"`. A nested skill has its own flat
+  entry, and its files are also in the enclosing skill's `resources`.
+- `resources/directory/read` lists a skill directory's direct children (`skill://<path>` or below, no trailing slash):
+  files as their `resources/list` entries and subdirectories as `mimeType: "inode/directory"`. A file or unknown URI is
+  `-32602`.
 - A message with no `id` (or `id: null`) is a notification, and one with no `method` is a client response. Neither gets
   a reply; over HTTP that is `202 Accepted` with an empty body. A batch answers only its requests, in order.
 - A tool that throws produces a result with `isError: true`, not a JSON-RPC error, so the model reads the message and
   can retry. `MCPToolError` passes its message through unchanged; any other error becomes
   `Tool failed: <localizedDescription>`. An unknown tool is `-32602`.
-- A string result is returned as text verbatim. Any other result is pretty-printed JSON text with sorted keys, because
-  client support for structured content varies.
+- A `handler:` tool's string result is returned as text verbatim. Any other result is pretty-printed JSON text with
+  sorted keys, because client support for structured content varies. A `content:` tool's blocks are returned as given.
 
 ## Security model
 
-The server exposes whatever its tools can reach, so it is locked to the local user.
+The server exposes whatever its tools, resources and skills can reach, so it is locked to the local user.
 
 - **Loopback only.** The listener requires the loopback interface; it is never reachable from the LAN.
 - **Bearer token.** Every request needs `Authorization: Bearer <token>`, compared in constant time. `makeToken()`

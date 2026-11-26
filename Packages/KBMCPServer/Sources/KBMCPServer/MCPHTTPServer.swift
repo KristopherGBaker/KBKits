@@ -6,7 +6,7 @@ import Synchronization
 /// Minimal MCP "Streamable HTTP" transport: `POST /mcp` with a JSON-RPC body, answered with a
 /// single JSON response (no SSE stream, no sessions).
 ///
-/// Security posture, because a tool server exposes whatever its tools can reach:
+/// Security posture, because the server exposes whatever its tools, resources and skills can reach:
 /// - Listens on loopback only (`requiredInterfaceType = .loopback`), never a LAN interface.
 /// - Every request needs `Authorization: Bearer <token>` (constant-time compare).
 /// - `Host` and `Origin` must be local, which defeats DNS rebinding from a web page.
