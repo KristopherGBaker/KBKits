@@ -11,6 +11,24 @@ public struct MCPToolError: Error, Sendable, Equatable, LocalizedError {
     public var errorDescription: String? { message }
 }
 
+/// One block of a tool result's `content`, as MCP's `CallToolResult` defines it.
+public enum MCPContent: Sendable, Equatable {
+    /// `{"type":"text","text":…}`.
+    case text(String)
+    /// `{"type":"image","data":<base64>,"mimeType":…}`; `data` is the raw image bytes.
+    case image(data: Data, mimeType: String)
+
+    /// The block as it goes on the wire.
+    public var wireValue: MCPValue {
+        switch self {
+        case .text(let text):
+            ["type": "text", "text": .string(text)]
+        case .image(let data, let mimeType):
+            ["type": "image", "data": .string(data.base64EncodedString()), "mimeType": .string(mimeType)]
+        }
+    }
+}
+
 /// One callable tool: its advertised schema plus the handler that runs it.
 public struct MCPTool: Sendable {
     public let name: String
@@ -19,7 +37,13 @@ public struct MCPTool: Sendable {
     public let inputSchema: MCPValue
     public let readOnly: Bool
     public let destructive: Bool
+    /// The tool's output as one value. For a tool built from content blocks this is the blocks'
+    /// wire form, an array of `{"type":…}` objects.
     public let handler: @Sendable (MCPValue) async throws -> MCPValue
+    /// The tool's output as the content blocks `tools/call` answers with. For a tool built from
+    /// an `MCPValue` handler this is one text block: a string verbatim, anything else as
+    /// pretty-printed JSON with sorted keys.
+    public let contentHandler: @Sendable (MCPValue) async throws -> [MCPContent]
 
     public init(
         name: String,
@@ -37,6 +61,41 @@ public struct MCPTool: Sendable {
         self.readOnly = readOnly
         self.destructive = destructive
         self.handler = handler
+        self.contentHandler = { [.text(Self.render(try await handler($0)))] }
+    }
+
+    /// A tool that answers with content blocks (text and images). Disfavoured so a closure that
+    /// fits both initializers, such as one that only throws, keeps resolving to the `MCPValue` one.
+    @_disfavoredOverload
+    public init(
+        name: String,
+        title: String,
+        description: String,
+        inputSchema: MCPValue,
+        readOnly: Bool = false,
+        destructive: Bool = false,
+        content: @escaping @Sendable (MCPValue) async throws -> [MCPContent]
+    ) {
+        self.name = name
+        self.title = title
+        self.description = description
+        self.inputSchema = inputSchema
+        self.readOnly = readOnly
+        self.destructive = destructive
+        self.handler = { .array(try await content($0).map(\.wireValue)) }
+        self.contentHandler = content
+    }
+
+    /// Strings pass through as-is; structured output is pretty JSON text so every client
+    /// renders it (structured content support varies).
+    static func render(_ value: MCPValue) -> String {
+        if let text = value.stringValue { return text }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) else {
+            return "null"
+        }
+        return text
     }
 
     /// The `tools/list` entry. A read-only tool is also advertised as idempotent; no tool here

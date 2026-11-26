@@ -2,26 +2,73 @@ import Foundation
 
 /// Transport-independent MCP (Model Context Protocol) server core.
 ///
-/// Speaks JSON-RPC 2.0 and implements the slice of MCP a tool-only server needs: `initialize`,
-/// `ping`, `tools/list`, `tools/call`, and the `notifications/initialized` no-op. It is stateless
-/// per request (no session id), so the HTTP transport can serve any request independently.
+/// Speaks JSON-RPC 2.0 and implements `initialize`, `ping`, `tools/list`, `tools/call` and the
+/// `notifications/initialized` no-op; with a resource provider or skills, `resources/list` and
+/// `resources/read`; with skills, the Skills extension's `skills/list` and `skills/get` (SEP-2640),
+/// and `resources/directory/read` when `directoryRead` is declared. It is stateless per request
+/// (no session id), so the HTTP transport can serve any request independently.
 public final class MCPRequestHandler: Sendable {
     /// Newest first; an unknown or missing requested version negotiates to the first.
     public static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+    /// The page size `resources/list`, `skills/list` and `resources/directory/read` use by default.
+    public static let defaultPageSize = 100
 
     private let serverName: String
     private let serverVersion: String
     private let instructions: String
     private let tools: [String: MCPTool]
     private let orderedTools: [MCPTool]
+    let resourceProvider: MCPResourceProvider?
+    /// Nil when the Skills extension is not declared.
+    let skills: [MCPSkill]?
+    let directoryRead: Bool
+    let pageSize: Int
 
     /// Tools are listed in the order given. When two share a name, the first one handles calls.
-    public init(serverName: String, serverVersion: String, instructions: String, tools: [MCPTool]) {
+    public convenience init(serverName: String, serverVersion: String, instructions: String, tools: [MCPTool]) {
+        self.init(
+            serverName: serverName,
+            serverVersion: serverVersion,
+            instructions: instructions,
+            tools: tools,
+            resources: nil,
+            skills: nil
+        )
+    }
+
+    /// A server with tools and, optionally, resources and skills.
+    ///
+    /// - `resources`: serves `resources/list` and `resources/read` and declares the `resources`
+    ///   capability.
+    /// - `skills`: declares the `io.modelcontextprotocol/skills` extension (and `resources`), serves
+    ///   `skills/list` and `skills/get`, and serves each skill's files as `skill://` resources. An
+    ///   empty array declares the extension with an empty catalog; nil declares nothing. When two
+    ///   skills share a path, the first one is served.
+    /// - `skillsDirectoryRead`: also declares `directoryRead` and serves `resources/directory/read`.
+    ///   It has no effect without `skills`.
+    /// - `pageSize`: the most items one page of `resources/list`, `skills/list` or
+    ///   `resources/directory/read` carries (at least 1).
+    public init(
+        serverName: String,
+        serverVersion: String,
+        instructions: String,
+        tools: [MCPTool],
+        resources: MCPResourceProvider? = nil,
+        skills: [MCPSkill]? = nil,
+        skillsDirectoryRead: Bool = false,
+        pageSize: Int = MCPRequestHandler.defaultPageSize
+    ) {
         self.serverName = serverName
         self.serverVersion = serverVersion
         self.instructions = instructions
         self.orderedTools = tools
         self.tools = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        self.resourceProvider = resources
+        var seenPaths = Set<String>()
+        self.skills = skills.map { $0.filter { seenPaths.insert($0.path).inserted } }
+        self.directoryRead = skills != nil && skillsDirectoryRead
+        self.pageSize = max(1, pageSize)
     }
 
     /// Handles one HTTP POST body. Returns the response body, or `nil` when the body held only
@@ -64,7 +111,13 @@ public final class MCPRequestHandler: Sendable {
         case "tools/call":
             return await callTool(id: id, params: params)
         default:
-            return Self.errorResponse(id: id, code: -32601, message: "Method not found: \(method)")
+            guard let extended = await handleExtension(method: method, params: params) else {
+                return Self.errorResponse(id: id, code: -32601, message: "Method not found: \(method)")
+            }
+            switch extended {
+            case .success(let result): return Self.result(id: id, result)
+            case .failure(let error): return Self.errorResponse(id: id, error)
+            }
         }
     }
 
@@ -74,10 +127,25 @@ public final class MCPRequestHandler: Sendable {
             ?? Self.supportedProtocolVersions[0]
         return Self.result(id: id, [
             "protocolVersion": .string(version),
-            "capabilities": ["tools": ["listChanged": false]],
+            "capabilities": capabilities,
             "serverInfo": ["name": .string(serverName), "version": .string(serverVersion)],
             "instructions": .string(instructions)
         ])
+    }
+
+    /// `tools` always; `resources` with a provider or skills; the Skills extension with skills.
+    /// Extensions are declared in `initialize`'s `capabilities.extensions`, as SEP-2133 allows for
+    /// the initialization-based protocol versions this handler speaks.
+    private var capabilities: MCPValue {
+        var capabilities: [String: MCPValue] = ["tools": ["listChanged": false]]
+        if servesResources {
+            capabilities["resources"] = ["subscribe": false, "listChanged": false]
+        }
+        if skills != nil {
+            let settings: MCPValue = directoryRead ? ["directoryRead": true] : [:]
+            capabilities["extensions"] = [Self.skillsExtension: settings]
+        }
+        return .object(capabilities)
     }
 
     private func callTool(id: MCPValue, params: MCPValue) async -> MCPValue {
@@ -87,32 +155,20 @@ public final class MCPRequestHandler: Sendable {
         }
         let arguments = params["arguments"] ?? [:]
         do {
-            let output = try await tool.handler(arguments)
-            return Self.result(id: id, Self.toolResult(text: Self.render(output), isError: false))
+            let content = try await tool.contentHandler(arguments)
+            return Self.result(id: id, Self.toolResult(content, isError: false))
         } catch let error as MCPToolError {
-            return Self.result(id: id, Self.toolResult(text: error.message, isError: true))
+            return Self.result(id: id, Self.toolResult([.text(error.message)], isError: true))
         } catch {
             let text = "Tool failed: \(error.localizedDescription)"
-            return Self.result(id: id, Self.toolResult(text: text, isError: true))
+            return Self.result(id: id, Self.toolResult([.text(text)], isError: true))
         }
     }
 
     // MARK: - Envelope helpers
 
-    private static func toolResult(text: String, isError: Bool) -> MCPValue {
-        ["content": [["type": "text", "text": .string(text)]], "isError": .bool(isError)]
-    }
-
-    /// Strings pass through as-is; structured output is pretty JSON text so every client
-    /// renders it (structured content support varies).
-    private static func render(_ value: MCPValue) -> String {
-        if let text = value.stringValue { return text }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) else {
-            return "null"
-        }
-        return text
+    private static func toolResult(_ content: [MCPContent], isError: Bool) -> MCPValue {
+        ["content": .array(content.map(\.wireValue)), "isError": .bool(isError)]
     }
 
     static func result(id: MCPValue, _ result: MCPValue) -> MCPValue {
@@ -121,6 +177,12 @@ public final class MCPRequestHandler: Sendable {
 
     static func errorResponse(id: MCPValue, code: Int, message: String) -> MCPValue {
         ["jsonrpc": "2.0", "id": id, "error": ["code": .number(Double(code)), "message": .string(message)]]
+    }
+
+    static func errorResponse(id: MCPValue, _ error: RPCError) -> MCPValue {
+        var object: [String: MCPValue] = ["code": .number(Double(error.code)), "message": .string(error.message)]
+        if let data = error.data { object["data"] = data }
+        return ["jsonrpc": "2.0", "id": id, "error": .object(object)]
     }
 
     private func encode(_ value: MCPValue) -> Data? {
