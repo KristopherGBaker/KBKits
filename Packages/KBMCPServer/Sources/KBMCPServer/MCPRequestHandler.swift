@@ -47,16 +47,17 @@ public final class MCPRequestHandler: Sendable {
     ///   capability.
     /// - `skills`: declares the `io.modelcontextprotocol/skills` extension (and `resources`), serves
     ///   `skills/list` and `skills/get`, and serves each skill's files as `skill://` resources. An
-    ///   empty array declares the extension with an empty catalog; nil declares nothing. When two
-    ///   skills share a path, the first one is served.
+    ///   empty array declares the extension with an empty catalog; nil declares nothing. Each path
+    ///   belongs to the skill with the innermost root containing it, whatever the order given.
     /// - `skillsDirectoryRead`: also declares `directoryRead` and serves `resources/directory/read`.
     ///   It has no effect without `skills`.
     /// - `pageSize`: the most items one page of `resources/list`, `skills/list` or
     ///   `resources/directory/read` carries, clamped to `1...maxPageSize`.
     ///
-    /// Throws `MCPSkillError` when the skills do not form one consistent tree: a path that is a file
-    /// in one skill and a directory in another (a nested skill's root included), or one URI given
-    /// different bytes by two skills (an enclosing skill and a skill nested in it).
+    /// Throws `MCPSkillError` when the skills do not form one consistent tree: two skills with the
+    /// same root, a path that is a file in one skill and a directory in another (a nested skill's
+    /// root included), or an enclosing skill holding a file inside a static nested skill that the
+    /// nested skill lacks or gives different bytes.
     public convenience init(
         serverName: String,
         serverVersion: String,
@@ -67,16 +68,14 @@ public final class MCPRequestHandler: Sendable {
         skillsDirectoryRead: Bool = false,
         pageSize: Int = MCPRequestHandler.defaultPageSize
     ) throws {
-        var seenPaths = Set<String>()
-        let served = skills.map { $0.filter { seenPaths.insert($0.path).inserted } }
-        try Self.checkTree(of: served ?? [])
+        try Self.checkTree(of: skills ?? [])
         self.init(
             checkedServerName: serverName,
             serverVersion: serverVersion,
             instructions: instructions,
             tools: tools,
             resources: resources,
-            skills: served,
+            skills: skills,
             skillsDirectoryRead: skillsDirectoryRead,
             pageSize: pageSize
         )

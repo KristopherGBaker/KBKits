@@ -197,15 +197,13 @@ public struct MCPSkill: Sendable {
         }
     }
 
-    /// The `skills/list` and `skills/get` entry.
-    var entry: MCPValue { entry(including: { _ in true }) }
-
-    /// The entry with only the files `including` accepts (by relative path) in its manifest.
-    func entry(including: (String) -> Bool) -> MCPValue {
+    /// The skill's entry on its own, every file it holds in the manifest. The handler publishes
+    /// `MCPRequestHandler.entry(for:)` instead, which accounts for skills nested in this one.
+    var entry: MCPValue {
         let resources: MCPValue
         switch content {
         case .files(let files, _):
-            resources = .array(files.filter { including($0.relativePath) }.map { file in
+            resources = .array(files.map { file in
                 [
                     "uri": .string(uri(forRelativePath: file.relativePath)),
                     "digest": .string(file.digest),

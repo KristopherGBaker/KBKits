@@ -54,27 +54,26 @@ extension MCPRequestHandler {
 
     // MARK: - Methods
 
-    /// The provider's resources, then every listed skill's visible files, each URI once.
+    /// The provider's resources, then every listed skill's own files, each URI once.
     ///
-    /// A URI that is a file of any served skill, listed or not, belongs to the skill: the provider's
-    /// entry for it is dropped, so the listing never disagrees with a skill's manifest. Nothing at or
-    /// below an unlisted skill's root is listed, whether through an enclosing skill or the provider.
+    /// Every skill path belongs to exactly one skill, its owner (see `owner(of:)`), and is listed
+    /// only when that owner is listed. A provider entry is dropped when its URI is a skill's file, or
+    /// when the skill owning its path is unlisted, so the listing never disagrees with a manifest
+    /// and never reveals an unlisted skill.
     private func listResources(params: MCPValue) async throws -> MCPValue {
         var skillFiles: [MCPResource] = []
         var owned = Set<String>()
         for skill in servedSkills {
-            let hidden = hiddenRoots(within: skill)
-            for file in try await skill.currentFiles() {
+            for file in try await ownFiles(of: skill) {
                 let resource = resource(for: file, of: skill)
                 owned.insert(resource.uri)
-                if skill.listed, !Self.isHidden(file.relativePath, of: skill, by: hidden) { skillFiles.append(resource) }
+                if skill.listed { skillFiles.append(resource) }
             }
         }
-        let unlistedRoots = servedSkills.filter { !$0.listed }.map(\.pathSegments)
         // A provider URI is compared in its canonical encoding, as a read would resolve it.
         let isSkillOnly = { (uri: String) -> Bool in
             guard let segments = SkillURI.segments(of: uri) else { return false }
-            return owned.contains(SkillURI.make(segments)) || unlistedRoots.contains { segments.starts(with: $0) }
+            return owned.contains(SkillURI.make(segments)) || self.owner(of: segments)?.listed == false
         }
         var seen = Set<String>()
         let provided = try await resourceProvider?.list() ?? []
@@ -83,16 +82,14 @@ extension MCPRequestHandler {
         return try page(resources.map(\.wireValue), params: params, key: "resources")
     }
 
-    /// A skill's own files are always served from the skill, so a read matches its manifest's
-    /// digest and size; any other URI goes to the provider.
+    /// A skill path is always read from its owner, so a read matches the owner's manifest whatever
+    /// order the skills were registered in; any other URI goes to the provider.
     private func readResource(params: MCPValue) async throws -> MCPValue {
         let uri = try requiredURI(params)
-        if let segments = SkillURI.segments(of: uri) {
-            for skill in servedSkills {
-                guard let relative = Self.relativePath(of: segments, below: skill), !relative.isEmpty else { continue }
-                guard let file = try await skill.currentFiles().first(where: { $0.relativePath == relative }) else { continue }
-                return ["contents": [contents(of: file, uri: skill.uri(forRelativePath: file.relativePath))]]
-            }
+        if let segments = SkillURI.segments(of: uri), let skill = owner(of: segments),
+           let relative = Self.relativePath(of: segments, below: skill), !relative.isEmpty,
+           let file = try await skill.currentFiles().first(where: { $0.relativePath == relative }) {
+            return ["contents": [contents(of: file, uri: skill.uri(forRelativePath: file.relativePath))]]
         }
         if let contents = try await resourceProvider?.read(uri) {
             return ["contents": [contents.wireValue]]
@@ -113,76 +110,140 @@ extension MCPRequestHandler {
         return ["skill": entry(for: skill)]
     }
 
-    /// The direct children of a directory at or below a skill's root, merged across every served
-    /// skill that contains it (an enclosing skill and the skills nested in it share directories). An
-    /// empty directory answers an empty `resources` array. A file of any skill is not a directory
-    /// (`-32602`), and an unlisted skill's subtree is not shown through an enclosing skill.
+    /// The direct children of a directory, answered by the directory's owner: its own files and
+    /// directories there, and a directory entry leading to each visible skill nested below. An empty
+    /// directory answers an empty `resources` array. A file is not a directory (`-32602`), and an
+    /// unlisted skill's subtree is not shown through the skill enclosing it.
     private func readDirectory(params: MCPValue) async throws -> MCPValue {
         let uri = try requiredURI(params)
         let notFound = RPCError.invalidParams("Directory not found", uri: .string(uri))
-        guard let segments = SkillURI.segments(of: uri) else { throw notFound }
-        var children: [String: MCPResource] = [:]
-        var isDirectory = false
-        for skill in servedSkills {
-            guard let directory = Self.relativePath(of: segments, below: skill) else { continue }
-            let files = try await skill.currentFiles()
-            if files.contains(where: { $0.relativePath == directory }) { throw notFound }
-            let hidden = hiddenRoots(within: skill)
-            guard !Self.isHidden(directory, of: skill, by: hidden) else { continue }
-            let directories = skill.directories(holding: files)
-            guard directory.isEmpty || directories.contains(directory) else { continue }
-            isDirectory = true
-            for child in directories where Self.parent(of: child) == directory && !Self.isHidden(child, of: skill, by: hidden) {
-                let childURI = skill.uri(forRelativePath: child)
-                let name = child.split(separator: "/").last.map(String.init) ?? child
-                children[childURI] = children[childURI] ?? MCPResource(uri: childURI, name: name, mimeType: Self.directoryMimeType)
-            }
-            for file in files where Self.parent(of: file.relativePath) == directory && !Self.isHidden(file.relativePath, of: skill, by: hidden) {
-                // A file wins over a directory another (dynamic) skill puts at the same path.
-                let resource = resource(for: file, of: skill)
-                if children[resource.uri]?.mimeType == Self.directoryMimeType || children[resource.uri] == nil {
-                    children[resource.uri] = resource
-                }
-            }
+        guard let segments = SkillURI.segments(of: uri), let skill = owner(of: segments),
+              let directory = Self.relativePath(of: segments, below: skill) else { throw notFound }
+        let files = try await ownFiles(of: skill)
+        if files.contains(where: { $0.relativePath == directory }) { throw notFound }
+        let nested = nestedSkills(within: skill)
+        let own = skill.directories(holding: files).filter { path in
+            let full = skill.pathSegments + path.split(separator: "/").map(String.init)
+            return !nested.contains { full.starts(with: $0.pathSegments) }
         }
-        guard isDirectory else { throw notFound }
+        // A directory on the way to a nested skill, unless an unlisted skill lies on that way.
+        let visibleNested = nested.filter { inner in
+            !nested.contains { !$0.listed && inner.pathSegments.starts(with: $0.pathSegments) }
+        }
+        let leading = Set(visibleNested.flatMap { inner -> [String] in
+            let below = inner.pathSegments.dropFirst(skill.pathSegments.count)
+            return below.indices.map { below[below.startIndex...$0].joined(separator: "/") }
+        })
+        let directories = own.union(leading)
+        guard directory.isEmpty || directories.contains(directory) else { throw notFound }
+        var children: [String: MCPResource] = [:]
+        for child in directories where Self.parent(of: child) == directory {
+            let childURI = skill.uri(forRelativePath: child)
+            let name = child.split(separator: "/").last.map(String.init) ?? child
+            children[childURI] = MCPResource(uri: childURI, name: name, mimeType: Self.directoryMimeType)
+        }
+        for file in files where Self.parent(of: file.relativePath) == directory {
+            let resource = resource(for: file, of: skill)
+            children[resource.uri] = resource
+        }
         let ordered = children.values.sorted { $0.uri < $1.uri }
         return try page(ordered.map(\.wireValue), params: params, key: "resources")
     }
 
-    // MARK: - Unlisted subtrees
+    // MARK: - Ownership
 
-    /// The entry `skills/list` and `skills/get` publish: the skill's own manifest without the files
-    /// of any unlisted skill nested in it.
-    private func entry(for skill: MCPSkill) -> MCPValue {
-        let hidden = hiddenRoots(within: skill)
-        guard !hidden.isEmpty else { return skill.entry }
-        return skill.entry(including: { !Self.isHidden($0, of: skill, by: hidden) })
+    /// The skill owning `segments`: the served skill with the innermost (longest) root at or above
+    /// them. Roots are unique (`checkTree(of:)`), so there is at most one, whatever the registration
+    /// order.
+    private func owner(of segments: [String]) -> MCPSkill? {
+        servedSkills.filter { segments.starts(with: $0.pathSegments) }
+            .max { $0.pathSegments.count < $1.pathSegments.count }
     }
 
-    /// The roots of the unlisted skills nested strictly inside `skill`, as full path segments.
-    private func hiddenRoots(within skill: MCPSkill) -> [[String]] {
+    /// The served skills whose roots are strictly below `skill`'s, at any depth.
+    private func nestedSkills(within skill: MCPSkill) -> [MCPSkill] {
         let root = skill.pathSegments
-        return servedSkills.compactMap { other in
-            let segments = other.pathSegments
-            return !other.listed && segments.count > root.count && segments.starts(with: root) ? segments : nil
+        return servedSkills.filter { $0.pathSegments.count > root.count && $0.pathSegments.starts(with: root) }
+    }
+
+    /// The nested skills with no other skill between them and `skill`.
+    private func childSkills(of skill: MCPSkill) -> [MCPSkill] {
+        nestedSkills(within: skill).filter { owner(of: Array($0.pathSegments.dropLast()))?.path == skill.path }
+    }
+
+    /// The files `skill` owns: those it holds that are not at or below a nested skill's root.
+    private func ownFiles(of skill: MCPSkill) async throws -> [(relativePath: String, data: Data)] {
+        let files = try await skill.currentFiles()
+        let nested = nestedSkills(within: skill).map(\.pathSegments)
+        guard !nested.isEmpty else { return files }
+        return files.filter { file in
+            let full = skill.pathSegments + file.relativePath.split(separator: "/").map(String.init)
+            return !nested.contains { full.starts(with: $0) }
         }
     }
 
-    /// True when `relativePath` below `skill`'s root is at or below one of `hidden`.
-    private static func isHidden(_ relativePath: String, of skill: MCPSkill, by hidden: [[String]]) -> Bool {
-        guard !hidden.isEmpty else { return false }
-        let segments = skill.pathSegments + relativePath.split(separator: "/").map(String.init)
-        return hidden.contains { segments.starts(with: $0) }
+    /// The entry `skills/list` and `skills/get` publish. Its manifest is complete (SEP-2640): the
+    /// skill's own files, and each listed child skill's published files with the child's digests.
+    /// An unlisted child's subtree is left out. When the skill, or any child it includes, is
+    /// dynamic, no digests can be stated and `resources` is `"dynamic"`.
+    private func entry(for skill: MCPSkill) -> MCPValue {
+        ["uri": .string(skill.uri), "frontmatter": skill.frontmatter, "resources": manifest(of: skill).map(MCPValue.array) ?? "dynamic"]
+    }
+
+    private func manifest(of skill: MCPSkill) -> [MCPValue]? {
+        guard case .files(let files, _) = skill.content else { return nil }
+        let nested = nestedSkills(within: skill).map(\.pathSegments)
+        var result: [MCPValue] = files.compactMap { file in
+            let full = skill.pathSegments + file.relativePath.split(separator: "/").map(String.init)
+            guard !nested.contains(where: { full.starts(with: $0) }) else { return nil }
+            return [
+                "uri": .string(skill.uri(forRelativePath: file.relativePath)),
+                "digest": .string(file.digest),
+                "size": .number(Double(file.data.count))
+            ]
+        }
+        for child in childSkills(of: skill) where child.listed {
+            guard let childManifest = manifest(of: child) else { return nil }
+            result += childManifest
+        }
+        return result
     }
 
     // MARK: - Tree consistency
 
-    /// Throws unless the static skills form one tree: no path is a file in one place and a directory
-    /// (a skill root, an ancestor of a file, or a declared directory) in another, and two skills that
-    /// share a file give it the same bytes. A dynamic skill's root counts as a directory; its files
-    /// are only known when read, where a file wins over a directory at the same path.
+    /// Throws unless the skills form one tree:
+    /// - no two skills share a root;
+    /// - no path is a file in one place and a directory (a skill root, an ancestor of a file, or a
+    ///   declared directory) in another;
+    /// - a file an enclosing skill holds inside a static nested skill's root is one the nested skill
+    ///   has too, with the same bytes (the nested skill owns that path, so anything else would be a
+    ///   copy no read ever serves). Inside a dynamic nested skill the enclosing skill's copies are
+    ///   simply never served.
+    ///
+    /// A dynamic skill's root counts as a directory; its files are only known when read, where a file
+    /// wins over a directory at the same path.
     static func checkTree(of skills: [MCPSkill]) throws {
+        var roots: [[String]: String] = [:]
+        for skill in skills {
+            if let other = roots[skill.pathSegments] {
+                throw MCPSkillError("Skills '\(other)' and '\(skill.path)' share the root \(skill.rootURI).")
+            }
+            roots[skill.pathSegments] = skill.path
+        }
+        for skill in skills {
+            guard case .files(let skillFiles, _) = skill.content else { continue }
+            for file in skillFiles {
+                let full = skill.pathSegments + file.relativePath.split(separator: "/").map(String.init)
+                let owner = skills.filter { full.starts(with: $0.pathSegments) }.max { $0.pathSegments.count < $1.pathSegments.count }
+                guard let owner, owner.path != skill.path, case .files(let ownerFiles, _) = owner.content else { continue }
+                let relative = full.dropFirst(owner.pathSegments.count).joined(separator: "/")
+                guard ownerFiles.contains(where: { $0.relativePath == relative }) else {
+                    throw MCPSkillError(
+                        "Skill '\(skill.path)' holds \(SkillURI.make(full)), inside nested skill '\(owner.path)', which has no such file."
+                    )
+                }
+            }
+        }
         var files: [[String]: (data: Data, skill: String)] = [:]
         var directories: Set<[String]> = []
         func addDirectory(_ segments: [String]) {
