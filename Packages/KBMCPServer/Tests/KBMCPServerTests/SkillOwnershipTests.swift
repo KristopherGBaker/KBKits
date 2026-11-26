@@ -203,4 +203,30 @@ import Testing
             }
         }
     }
+
+    /// A skill's limits apply to its complete manifest, its listed nested skills' files included, not only to the files it
+    /// was built from: an outer skill one file or byte under each limit on its own is refused once a nested skill pushes it over.
+    @Test func theLimitsApplyToTheMergedManifest() throws {
+        let frontmatter: MCPValue = ["name": "outer", "description": "d"]
+        let inner = try MCPSkill(path: "lim/outer/inner", frontmatter: ["name": "inner", "description": "d"],
+                                 files: ["SKILL.md": Data("# inner".utf8), "a.md": Data("a".utf8)])
+        var many: [String: Data] = ["SKILL.md": Data("# outer".utf8)]
+        for index in 1..<MCPSkill.maxFiles { many["f\(index).md"] = Data("x".utf8) }
+        let full = try MCPSkill(path: "lim/outer", frontmatter: frontmatter, files: many)
+        let big = try MCPSkill(path: "lim/outer", frontmatter: frontmatter, files: [
+            "SKILL.md": Data("# outer".utf8),
+            "big.bin": Data(count: MCPSkill.maxTotalSize - "# outer".utf8.count)
+        ])
+        for (outer, limit) in [(full, "files"), (big, "bytes")] {
+            for skills in [[outer, inner], [inner, outer]] {
+                #expect {
+                    try MCPRequestHandler(serverName: "s", serverVersion: "v", instructions: "", tools: [], skills: skills)
+                } throws: { error in
+                    (error as? MCPSkillError)?.message.contains(limit) == true
+                }
+            }
+            // On its own, each outer skill is exactly at its limit and accepted.
+            _ = try MCPRequestHandler(serverName: "s", serverVersion: "v", instructions: "", tools: [], skills: [outer])
+        }
+    }
 }

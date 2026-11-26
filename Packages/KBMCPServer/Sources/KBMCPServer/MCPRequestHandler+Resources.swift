@@ -209,6 +209,21 @@ extension MCPRequestHandler {
         return result
     }
 
+    /// Throws unless every static skill's complete manifest (its own files and its listed nested skills') is within
+    /// SEP-2640's per-skill limits, which `MCPSkill` checks only on the files it is built from.
+    func checkManifestLimits() throws {
+        for skill in servedSkills {
+            guard let entries = manifest(of: skill) else { continue }
+            guard entries.count <= MCPSkill.maxFiles else {
+                throw MCPSkillError("Skill '\(skill.path)' lists \(entries.count) files with its nested skills; the limit is \(MCPSkill.maxFiles).")
+            }
+            let total = entries.reduce(0) { $0 + ($1["size"]?.intValue ?? 0) }
+            guard total <= MCPSkill.maxTotalSize else {
+                throw MCPSkillError("Skill '\(skill.path)' is \(total) bytes with its nested skills; the limit is \(MCPSkill.maxTotalSize).")
+            }
+        }
+    }
+
     // MARK: - Tree consistency
 
     /// Throws unless the skills form one tree:

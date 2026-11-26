@@ -79,6 +79,7 @@ public final class MCPRequestHandler: Sendable {
             skillsDirectoryRead: skillsDirectoryRead,
             pageSize: pageSize
         )
+        try checkManifestLimits()
     }
 
     private init(
