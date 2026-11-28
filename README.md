@@ -24,6 +24,7 @@ built and linked.
 | `KBLLMURLSession` | The live `URLSession` transport the network adapters run over, and the credential stores (the environment, the Keychain). |
 | `KBLLMTesting` | Offline fakes for tests. |
 | `KBMCPServer` | Host an MCP server from an app (tools with text and image results, resources, and skills over the MCP Skills extension), over loopback Streamable HTTP or stdio, so a local agent such as Claude Code can call into it. No dependencies. |
+| `KBMCPClient` | Connect an app to MCP servers over stdio (each in a process group of its own) or streamable HTTP with OAuth 2.1 sign-in, and use their tools, resources and skills; plus the `mcpServers` config file. The app passes its identity and config folder. Depends on KBMCPServer only. |
 
 **Markdown**
 

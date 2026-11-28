@@ -3,6 +3,22 @@
 KBKits is versioned as one package: every product shares the root package's version. See
 `README.md`, "Releasing".
 
+## Unreleased
+
+### Added
+
+- KBMCPClient, a new product: an MCP client, moved from Silverpoint with its behavior unchanged. It connects over stdio
+  (each server spawned as the leader of its own process group, ended as a group on close) and streamable HTTP, with
+  OAuth 2.1 sign-in for HTTP servers (discovery, Client ID Metadata Document, dynamic registration, PKCE, a loopback
+  redirect listener, refresh). Its `initialize` declares the skills extension, and it lists and calls tools, reads
+  resources and skills, and loads and saves the `mcpServers` config file. Everything app-specific is a parameter with no
+  default: `MCPClientIdentity` (the `clientInfo` name and version, the metadata document URL and client name, the
+  registration client name, and the display name the OAuth messages and the redirect page use) is required by
+  `MCPClient` and `MCPAuthorization`, `MCPClientMetadataDocument.json(for:)` renders the document the app hosts, and
+  `MCPServersFile.defaultURL`/`defaultLogDirectory` take the app's folder and override variable. It depends on
+  KBMCPServer only and builds for iOS, where stdio servers cannot start. The test-only `FakeMCPServer` executable and
+  `MCPTestSupport` target come with it; no product contains them. See `Packages/KBMCPClient/README.md`.
+
 ## 1.3.0
 
 ### Added
