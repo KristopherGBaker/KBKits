@@ -10,8 +10,11 @@ import Synchronization
 /// - Listens on loopback only (`requiredInterfaceType = .loopback`), never a LAN interface.
 /// - Every request needs `Authorization: Bearer <token>` (constant-time compare).
 /// - `Host` and `Origin` must be local, which defeats DNS rebinding from a web page.
-/// - Headers and bodies are capped, stalled connections time out, and every connection is
-///   closed after one exchange.
+/// - Headers and bodies are capped, and every connection is closed after one exchange.
+/// - `connectionTimeout` is a read deadline: the time a client has, from connecting, to deliver
+///   its whole request (headers and body, within the caps above). A client that hasn't is
+///   cancelled. It does not bound the handler: once a request is routed, its reply is written
+///   whenever the handler answers, so how long a tool may take is the app's to bound.
 public final class MCPHTTPServer: Sendable {
     public enum State: Sendable, Equatable {
         case stopped
@@ -19,6 +22,8 @@ public final class MCPHTTPServer: Sendable {
         case failed(String)
     }
 
+    /// How long a client has, from connecting, to deliver its whole request. Not a bound on the
+    /// handler: a routed request is answered whenever its handler finishes.
     public static let defaultConnectionTimeout = Duration.seconds(30)
 
     static let maxBodyBytes = 8 * 1024 * 1024
@@ -145,14 +150,24 @@ public final class MCPHTTPServer: Sendable {
 
     private func accept(_ connection: NWConnection) {
         connection.start(queue: queue)
-        // A stalled client shouldn't hold a connection open forever.
+        // A client that hasn't delivered its whole request within `connectionTimeout` shouldn't
+        // hold a connection open forever. Once a request is routed the deadline no longer applies:
+        // the handler's reply is written whenever it comes.
+        //
+        // Race-free: this closure and every `receive` completion run on the one serial `queue`
+        // (the connection is started on it), and `deadline` is Mutex-guarded besides. Only the
+        // first transition out of `awaiting` succeeds, so either the deadline expires first and
+        // nothing is routed afterwards, or the request is routed first and the deadline does nothing.
+        let deadline = ReadDeadline()
         let (seconds, attoseconds) = connectionTimeout.components
         let nanoseconds = seconds * 1_000_000_000 + attoseconds / 1_000_000_000
-        queue.asyncAfter(deadline: .now() + .nanoseconds(Int(nanoseconds))) { connection.cancel() }
-        receive(on: connection, buffer: Data())
+        queue.asyncAfter(deadline: .now() + .nanoseconds(Int(nanoseconds))) {
+            if deadline.expire() { connection.cancel() }
+        }
+        receive(on: connection, buffer: Data(), deadline: deadline)
     }
 
-    private func receive(on connection: NWConnection, buffer: Data) {
+    private func receive(on connection: NWConnection, buffer: Data, deadline: ReadDeadline) {
         connection.receive(
             minimumIncompleteLength: 1,
             maximumLength: 64 * 1024
@@ -166,12 +181,14 @@ public final class MCPHTTPServer: Sendable {
                 if error != nil || isComplete {
                     connection.cancel()
                 } else {
-                    self.receive(on: connection, buffer: buffer)
+                    self.receive(on: connection, buffer: buffer, deadline: deadline)
                 }
             case .malformed(let status, let message):
                 let response = Response(status: status, body: Data(message.utf8), contentType: "text/plain")
                 Self.respond(connection, response)
             case .request(let request):
+                // The deadline already cancelled this connection: route nothing, send nothing.
+                guard deadline.route() else { return }
                 Task { [handler = self.handler, token = self.token] in
                     Self.respond(connection, await Self.route(request, handler: handler, token: token))
                 }
@@ -187,5 +204,27 @@ public final class MCPHTTPServer: Sendable {
             isComplete: true,
             completion: .contentProcessed { _ in connection.cancel() }
         )
+    }
+}
+
+/// One connection's read deadline. It starts `awaiting` and ends in exactly one of two terminal
+/// phases: `routed` (a whole request arrived first) or `expired` (the deadline fired first).
+private final class ReadDeadline: Sendable {
+    private enum Phase { case awaiting, routed, expired }
+
+    private let phase = Mutex(Phase.awaiting)
+
+    /// `awaiting → routed`. False when the deadline already expired.
+    func route() -> Bool { leaveAwaiting(for: .routed) }
+
+    /// `awaiting → expired`. False when a request was already routed.
+    func expire() -> Bool { leaveAwaiting(for: .expired) }
+
+    private func leaveAwaiting(for next: Phase) -> Bool {
+        phase.withLock { current -> Bool in
+            guard current == .awaiting else { return false }
+            current = next
+            return true
+        }
     }
 }

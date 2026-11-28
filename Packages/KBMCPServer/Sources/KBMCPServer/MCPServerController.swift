@@ -17,15 +17,25 @@ public final class MCPServerController {
     public private(set) var state: MCPHTTPServer.State = .stopped
 
     private let handler: MCPRequestHandler
+    /// Passed to every server this controller starts: the time a client has to deliver its
+    /// request. It does not bound how long a handler runs.
+    private let connectionTimeout: Duration
     @ObservationIgnored private var server: MCPHTTPServer?
     /// Bumped by every restart, so an overtaken restart drops the server it started.
     @ObservationIgnored private var generation = 0
 
-    public init(port: UInt16, token: String, isEnabled: Bool, handler: MCPRequestHandler) {
+    public init(
+        port: UInt16,
+        token: String,
+        isEnabled: Bool,
+        handler: MCPRequestHandler,
+        connectionTimeout: Duration = MCPHTTPServer.defaultConnectionTimeout
+    ) {
         self.port = port
         self.token = token
         self.isEnabled = isEnabled
         self.handler = handler
+        self.connectionTimeout = connectionTimeout
     }
 
     /// Endpoint URL to give an agent: the bound port while running, else the configured one.
@@ -92,7 +102,7 @@ public final class MCPServerController {
             state = .stopped
             return
         }
-        let newServer = MCPHTTPServer(handler: handler, token: token)
+        let newServer = MCPHTTPServer(handler: handler, token: token, connectionTimeout: connectionTimeout)
         server = newServer
         let result = await newServer.start(port: port)
         guard mine == generation else {
