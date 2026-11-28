@@ -3,6 +3,26 @@
 KBKits is versioned as one package: every product shares the root package's version. See
 `README.md`, "Releasing".
 
+## 1.2.0
+
+### Added
+
+- KBMCPServer: image content in tool results. A tool built with `content:` answers with `MCPContent` blocks, text and
+  images mixed (`{"type":"image","data":<base64>,"mimeType":…}`); a `handler:` tool answers as before.
+- KBMCPServer: resources. An `MCPResourceProvider` (a fixed set, or `list`/`read` closures) serves `resources/list` and
+  `resources/read`, with text or binary bodies, `MCPResource` and `MCPResourceContents`.
+- KBMCPServer: the Skills extension (SEP-2640, `io.modelcontextprotocol/skills`), declared in `initialize`'s
+  `capabilities.extensions`. `MCPSkill` serves a skill folder (or a dynamic skill) as `skill://` resources and answers
+  `skills/list` and `skills/get` with each skill's front matter and manifest (`{uri, digest, size}` per file), and
+  `resources/directory/read` with `skillsDirectoryRead`. Nested skills, percent-encoded URIs, file and size limits
+  (`MCPSkill.maxFiles`, `maxTotalSize`), exact bytes and pagination (`defaultPageSize`, `maxPageSize`) are in
+  `Packages/KBMCPServer/README.md`, "Serving a skill" and "Protocol".
+
+### Changed
+
+- A server given no resource provider and no skills declares and answers exactly what it did in 1.1.0. Nothing a
+  consumer must change: the new `MCPRequestHandler` initializer takes the provider and skills, and the old one is kept.
+
 ## 1.1.0
 
 ### Added
