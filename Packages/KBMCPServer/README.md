@@ -201,7 +201,10 @@ standard error. `serve(_:write:)` takes any `AsyncSequence` of lines instead, wh
 
 `MCPHTTPServer(handler:token:)` can be used on its own. `start(port:)` returns `.running(port:)` with the port actually
 bound (pass 0 for any free port) or `.failed(message)`, and `stop()` is synchronous. The optional `connectionTimeout`
-parameter defaults to `MCPHTTPServer.defaultConnectionTimeout` (30 seconds).
+parameter is the time a client has to deliver its whole request, and defaults to
+`MCPHTTPServer.defaultConnectionTimeout` (30 seconds). It does not limit the handler: a tool that takes longer still
+gets its reply written. `MCPServerController(port:token:isEnabled:handler:connectionTimeout:)` passes the same value
+to every server it starts.
 
 ## Main types
 
@@ -239,7 +242,8 @@ parameter defaults to `MCPHTTPServer.defaultConnectionTimeout` (30 seconds).
 - `MCPHTTPServer`: the loopback transport and its `State` (`stopped`, `running(port:)`, `failed`).
 - `MCPServerController`: an `@MainActor @Observable` lifecycle around one server. It has `start()`, `setEnabled(_:)`,
   `setPort(_:)`, `regenerateToken()`, `stop()`, `endpoint`, `claudeCodeCommand(name:)` and `makeToken()`, and exposes
-  `isEnabled`, `port`, `token` and `state` for a settings screen to observe.
+  `isEnabled`, `port`, `token` and `state` for a settings screen to observe. Its optional `connectionTimeout:`
+  (default `MCPHTTPServer.defaultConnectionTimeout`) is passed to every server it starts.
 
 ### Why `MCPValue` and not `JSONValue`
 
@@ -310,7 +314,11 @@ The server exposes whatever its tools, resources and skills can reach, so it is 
   405 with `Allow: POST`, which a client reads as "no SSE stream offered".
 - **Size caps.** Headers are capped at 32 KiB (431). Bodies are capped at 8 MiB (413), refused on the declared
   `Content-Length` before any of the body is read. `Transfer-Encoding` of any kind is 501.
-- **Timeouts.** A connection that stalls is cancelled after 30 seconds (configurable through `connectionTimeout`).
+- **Timeouts.** A client has 30 seconds from connecting to deliver its whole request, headers and body; one that has
+  not is cancelled. The value is `connectionTimeout` on `MCPHTTPServer`, and the controller passes its own
+  `connectionTimeout:` through. The header and body caps above are unchanged. The timeout is a read deadline, not a
+  limit on the handler: once a request has been read, its reply is written whenever the handler answers, so how long
+  a tool may take is the app's to bound.
 - **One exchange per connection.** Each response carries `Connection: close` and `Cache-Control: no-store`, and the
   connection is closed after it is written.
 

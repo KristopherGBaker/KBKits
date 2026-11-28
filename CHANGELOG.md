@@ -3,6 +3,16 @@
 KBKits is versioned as one package: every product shares the root package's version. See
 `README.md`, "Releasing".
 
+## Unreleased
+
+### Fixed
+
+- KBMCPServer: a slow handler's reply is no longer cut off by the HTTP timeout. `connectionTimeout` (still 30 seconds
+  by default) is now a read deadline: it bounds the time a client has to deliver its whole request, and once a request
+  is read, its reply is written whenever the handler answers. Until now, any tool call taking longer than the timeout
+  lost its reply. `MCPServerController` takes an optional `connectionTimeout:` and passes it to every server it starts.
+  The existing initializers are unchanged.
+
 ## 1.2.0
 
 ### Added
