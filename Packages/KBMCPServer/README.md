@@ -136,6 +136,35 @@ The library does not parse YAML. The `frontmatter` you pass must be identical in
 `SKILL.md` begins with, every field included: it is published verbatim, and hosts compare it with the file field by
 field and refuse the skill on any difference.
 
+**Skills that change while the server runs.** The `skills:` array is fixed for the handler's lifetime. An app whose skills change while it runs (a skill edited on
+disk, a document's skills edited in the app) passes a `skillSource:` closure instead, which returns the current skills:
+
+```swift
+let library = SkillLibrary()                    // the app's own store of MCPSkill values
+
+let handler = MCPRequestHandler(                // does not throw: the checks run per request
+    serverName: "myapp",
+    serverVersion: "1.0.0",
+    instructions: "Load skill://git-workflow/SKILL.md before touching the repository.",
+    tools: [echo],
+    skillSource: { try await library.currentSkills() },
+    skillsDirectoryRead: true
+)
+```
+
+Each `skills/list`, `skills/get`, `resources/list`, `resources/read` and `resources/directory/read` calls the source
+exactly once and answers entirely from that snapshot, so a listing's digests, sizes and frontmatter always describe the
+bytes a read of the same snapshot returns, and an edit shows on the next request, with no restart. `initialize`,
+`ping` and tools never call it. Every snapshot gets the checks the `skills:` initializer runs at init (one tree, the
+per-skill limits of complete manifests). A source that throws, or a snapshot that fails them, answers that request
+`-32603` with the error's text; nothing else is reported, and the next request takes a fresh snapshot. The capability
+is declared whatever the source returns: an empty snapshot is an empty catalog.
+
+Cost: each request costs one call of the source, plus the tree and limit checks over the snapshot. There is no cache.
+Digests are computed when the app builds each `MCPSkill`, so a source that returns the same values again until
+something changes costs no rehash, and a digest can never disagree with the bytes it was computed from. Rebuild a
+skill (or call `MCPSkill(path:frontmatter:directory:)` again) only when its files change.
+
 `MCPSkill(path:frontmatter:files:)` takes the files in memory instead (relative path to bytes), and
 `MCPSkill.dynamic(path:frontmatter:files:)` takes a closure that produces them on every read, for generated content;
 its entry carries `"resources": "dynamic"` instead of digests. Pass `listed: false` to serve a skill only to clients
@@ -146,9 +175,10 @@ A nested skill (a `SKILL.md` below another skill's root) is registered as a skil
 frontmatter. Every path belongs to exactly one skill, the one whose root is the innermost containing it, so the result
 never depends on the order skills are registered in:
 - **Only static skills nest.** A dynamic skill may neither contain another skill nor sit inside one. Its files are
-  known only when read, so neither its manifest nor the tree around it could be checked. The full
-  `MCPRequestHandler` initializer throws an `MCPSkillError` naming both skills, whichever was registered first. A
-  dynamic skill beside other skills, with no root inside another's, is served as usual.
+  known only when read, so neither its manifest nor the tree around it could be checked. The `skills:` initializer
+  throws an `MCPSkillError` naming both skills, whichever was registered first; with `skillSource:`, the same check
+  runs on every request's snapshot, and a snapshot that fails it answers `-32603` for that request. A dynamic skill
+  beside other skills, with no root inside another's, is served as usual.
 - **Reads, listings and directory reads** of anything inside a nested skill's root are answered by the nested skill.
   The enclosing skill never serves its own copy there.
 - **The enclosing skill's manifest** is still complete, as SEP-2640 requires: its own files plus each listed nested
@@ -159,8 +189,9 @@ never depends on the order skills are registered in:
   from its own root down.
 
 A path is a file or a directory, never both. A skill with a file below another of its files (`a` and `a/b.txt`), or
-with a declared directory at or below a file, throws `MCPSkillError` at registration. The full `MCPRequestHandler`
-initializer throws when the skills disagree:
+with a declared directory at or below a file, throws `MCPSkillError` at registration. The `skills:` initializer of
+`MCPRequestHandler` throws when the skills disagree, and with `skillSource:` the same checks run on every request's
+snapshot, a failing one answering `-32603` for that request:
 - two skills share a root;
 - a dynamic skill contains another skill or sits inside one;
 - a path is a file in one skill and a directory in another (another skill's root included);
@@ -210,10 +241,11 @@ to every server it starts.
 
 - `MCPRequestHandler`: the transport-independent core. `handle(body:)` takes one request body and returns the reply
   bytes, or nil when nothing needs an answer. `supportedProtocolVersions` lists the protocol versions it speaks. The
-  four-argument initializer serves tools only; the full one adds `resources:`, `skills:`, `skillsDirectoryRead:` and
-  `pageSize:` (the most items on one page of a paginated list, `defaultPageSize` = 100, clamped to
-  `1...maxPageSize`, which is 10,000). The full one `throws` `MCPSkillError` when the skills do not form one tree;
-  the four-argument one cannot fail.
+  four-argument initializer serves tools only. The `skills:` initializer adds `resources:`, `skills:`,
+  `skillsDirectoryRead:` and `pageSize:` (the most items on one page of a paginated list, `defaultPageSize` = 100,
+  clamped to `1...maxPageSize`, which is 10,000), and `throws` `MCPSkillError` when the skills do not form one tree.
+  The `skillSource:` initializer takes the same parameters with a closure returning the current skills in place of
+  `skills:`; it is non-throwing, because it checks each request's snapshot instead. The four-argument one cannot fail.
 - `MCPTool`: a name, title, description, `inputSchema`, `readOnly` and `destructive` flags (both default to false), and
   an async throwing handler. Built with `handler:`, it maps arguments to one `MCPValue`; built with `content:`, to
   `[MCPContent]`. Both forms expose `handler` (an `MCPValue`; for a content tool, the blocks' wire form) and
@@ -261,6 +293,14 @@ use would work, but only if every call site did it. A distinct name removes the 
   provider or skills; `extensions: {"io.modelcontextprotocol/skills": {}}` with skills, or
   `{"directoryRead": true}` inside it with `skillsDirectoryRead`. A server with no provider and no skills declares
   exactly what it always did.
+- Capabilities are decided at init: a handler given a `skillSource:` declares the Skills extension and `resources`
+  whatever the source returns, so an empty snapshot is an empty `skills/list`, not a missing capability, and
+  `initialize` never calls the source.
+- Live skills: with `skillSource:`, each `skills/list`, `skills/get`, `resources/list`, `resources/read` and
+  `resources/directory/read` takes one snapshot (one call of the source) and answers from it alone, so one response
+  never mixes two snapshots. A snapshot that throws or fails the tree and limit checks answers `-32603` with the
+  error's text for that request only; it is reported no other way (no log, no callback), and the next request takes a
+  fresh snapshot.
 - Protocol versions, newest first: `2025-06-18`, `2025-03-26`, `2024-11-05`. `initialize` echoes a supported requested
   version and otherwise answers `2025-06-18`. The Skills extension needs no newer version: SEP-2133 lets a server on an
   initialization-based version (`2025-11-25` and earlier) declare extensions in `initialize`'s

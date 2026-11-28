@@ -3,6 +3,19 @@
 KBKits is versioned as one package: every product shares the root package's version. See
 `README.md`, "Releasing".
 
+## Unreleased
+
+### Added
+
+- KBMCPServer: live skills. `MCPRequestHandler(serverName:serverVersion:instructions:tools:resources:skillSource:…)`
+  takes an `@Sendable` async closure returning the current `[MCPSkill]` instead of a fixed `skills:` array, for apps
+  whose skills change while they run. Each `skills/list`, `skills/get`, `resources/list`, `resources/read` and
+  `resources/directory/read` calls `skillSource` once and answers from that snapshot, so listings, digests, sizes and
+  frontmatter always agree with what `resources/read` returns, with no restart. Each snapshot gets the tree and limit
+  checks the `skills:` initializer runs at init; a bad one answers `-32603` for that request only. The capability is
+  declared at init, whatever the source returns. The initializer does not throw, and the existing ones are unchanged.
+  See `Packages/KBMCPServer/README.md`, "Serving a skill" and "Protocol".
+
 ## 1.2.1
 
 ### Fixed
