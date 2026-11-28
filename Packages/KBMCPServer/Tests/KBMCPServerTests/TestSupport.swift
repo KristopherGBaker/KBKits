@@ -41,6 +41,57 @@ func echoTool(nonce: String, name: String = "echo", readOnly: Bool = false, dest
     }
 }
 
+/// A one-way flag a test can await with a deadline.
+final class TestSignal: Sendable {
+    private let raised = Mutex(false)
+
+    var isRaised: Bool { raised.withLock { $0 } }
+
+    func raise() { raised.withLock { $0 = true } }
+
+    /// True once the flag is raised, polling until `deadline` passes.
+    func wait(within deadline: Duration) async -> Bool {
+        let clock = ContinuousClock()
+        let end = clock.now + deadline
+        while clock.now < end {
+            if isRaised { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return isRaised
+    }
+}
+
+/// A tool that raises `entered` as it starts, sleeps `delay`, raises `finished`, then answers
+/// `<nonce>:<msg argument>`. The sleep ignores cancellation, so it always runs its full length.
+func slowTool(
+    nonce: String,
+    name: String = "slow",
+    delay: Duration = .seconds(1),
+    entered: TestSignal = TestSignal(),
+    finished: TestSignal = TestSignal()
+) -> MCPTool {
+    MCPTool(
+        name: name,
+        title: "Slow",
+        description: "Echoes msg behind a nonce, slowly.",
+        inputSchema: ["type": "object", "properties": ["msg": ["type": "string"]]],
+        readOnly: true,
+        handler: { (args: MCPValue) async -> MCPValue in
+            entered.raise()
+            let clock = ContinuousClock()
+            let end = clock.now + delay
+            while clock.now < end { try? await Task.sleep(until: end, clock: clock) }
+            finished.raise()
+            return .string("\(nonce):\(args["msg"]?.stringValue ?? "")")
+        }
+    )
+}
+
+/// A `tools/call` body for `name` with a `msg` argument.
+func callBody(_ name: String, msg: String, id: Int = 1) throws -> String {
+    try request("tools/call", ["name": .string(name), "arguments": ["msg": .string(msg)]], id: id)
+}
+
 func makeHandler(nonce: String, tools: [MCPTool]? = nil) -> MCPRequestHandler {
     MCPRequestHandler(
         serverName: "srv-\(nonce)",
@@ -102,7 +153,11 @@ struct RawReply: Sendable {
     var bytes = Data()
     var sawEOF = false
     var sawError = false
+    /// From just before connecting until the exchange ended.
     var elapsed: Duration = .zero
+    /// From the send's `.contentProcessed` completion until the exchange ended (`elapsed` when the
+    /// send never completed).
+    var sinceSend: Duration = .zero
 
     var text: String { String(bytes: bytes, encoding: .utf8) ?? "" }
     var closed: Bool { sawEOF || sawError }
@@ -134,13 +189,16 @@ func rawExchange(port: UInt16, payload: Data, deadline: Duration = .seconds(3)) 
     let started = clock.now
     return await withCheckedContinuation { (continuation: CheckedContinuation<RawReply, Never>) in
         let reply = Mutex<(done: Bool, value: RawReply)>((false, RawReply()))
+        let sent = Mutex<ContinuousClock.Instant?>(nil)
         let finish: @Sendable (_ eof: Bool, _ error: Bool) -> Void = { eof, error in
             let result = reply.withLock { state -> RawReply? in
                 guard !state.done else { return nil }
+                let now = clock.now
                 state.done = true
                 state.value.sawEOF = eof
                 state.value.sawError = error
-                state.value.elapsed = clock.now - started
+                state.value.elapsed = now - started
+                state.value.sinceSend = now - (sent.withLock { $0 } ?? started)
                 return state.value
             }
             guard let result else { return }
@@ -163,12 +221,43 @@ func rawExchange(port: UInt16, payload: Data, deadline: Duration = .seconds(3)) 
             if case .failed = state { finish(false, true) }
         }
         connection.start(queue: queue)
-        connection.send(content: payload, isComplete: false, completion: .contentProcessed { _ in })
+        connection.send(content: payload, isComplete: false, completion: .contentProcessed { _ in
+            sent.withLock { $0 = clock.now }
+        })
         read()
         let (seconds, attoseconds) = deadline.components
         let nanoseconds = Int(seconds * 1_000_000_000 + attoseconds / 1_000_000_000)
         queue.asyncAfter(deadline: .now() + .nanoseconds(nanoseconds)) { finish(false, false) }
     }
+}
+
+/// A raw TCP client the test can cancel mid-request: it sends a payload without closing the
+/// write side and never reads, so cancelling it is a client leaving before the reply.
+final class RawClient: Sendable {
+    private let connection: NWConnection
+    private let queue = DispatchQueue(label: "kbmcpserver.tests.rawclient")
+
+    private init(connection: NWConnection) {
+        self.connection = connection
+        connection.start(queue: queue)
+    }
+
+    /// Opens a connection to the loopback `port`.
+    static func connect(port: UInt16) throws -> RawClient {
+        let nwPort = try #require(NWEndpoint.Port(rawValue: port))
+        return RawClient(connection: NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp))
+    }
+
+    /// Sends `payload` and returns once the send's `.contentProcessed` completion has run.
+    func send(_ payload: Data) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            connection.send(content: payload, isComplete: false, completion: .contentProcessed { _ in
+                continuation.resume()
+            })
+        }
+    }
+
+    func cancel() { connection.cancel() }
 }
 
 /// A full HTTP/1.1 request as raw bytes.

@@ -97,4 +97,60 @@ import Testing
         #expect(subject.state == .stopped)
         #expect(subject.endpoint == "http://127.0.0.1:50123/mcp")
     }
+
+    // MARK: - connectionTimeout is passed through
+
+    /// A started controller on an ephemeral port with a 300 ms read deadline and a slow tool.
+    private func shortTimeoutController(token: String) async throws -> (MCPServerController, UInt16) {
+        let subject = MCPServerController(
+            port: 0,
+            token: token,
+            isEnabled: true,
+            handler: makeHandler(nonce: nonce, tools: [slowTool(nonce: nonce)]),
+            connectionTimeout: .milliseconds(300)
+        )
+        await subject.start()
+        guard case .running(let port) = subject.state, port != 0 else {
+            subject.stop()
+            throw MCPToolError("controller did not start: \(subject.state)")
+        }
+        return (subject, port)
+    }
+
+    /// Sends a partial request head and expects the server to close it near the 300 ms deadline.
+    private func expectStalledClientCutOff(port: UInt16) async throws {
+        let stalled = try await rawExchange(port: port, payload: Data("POST /mcp HTTP/1.1\r\nHost: loc".utf8))
+        #expect(stalled.closed)
+        #expect(stalled.bytes.isEmpty)
+        #expect(stalled.sinceSend >= .milliseconds(200))
+        #expect(stalled.sinceSend < .milliseconds(1300))
+    }
+
+    @Test func controllerServerAnswersASlowTool() async throws {
+        let token = "t-\(nonce)"
+        let (subject, port) = try await shortTimeoutController(token: token)
+        defer { subject.stop() }
+        let msg = UUID().uuidString
+        let reply = try await post(port: port, token: token, body: try callBody("slow", msg: msg))
+        #expect(reply.status == 200)
+        #expect(toolText(try JSONDecoder().decode(MCPValue.self, from: reply.data)).text == "\(nonce):\(msg)")
+    }
+
+    @Test func controllerServerCutsOffAStalledClient() async throws {
+        let (subject, port) = try await shortTimeoutController(token: "t-\(nonce)")
+        defer { subject.stop() }
+        try await expectStalledClientCutOff(port: port)
+    }
+
+    @Test func controllerKeepsTheTimeoutAfterRegenerateToken() async throws {
+        let (subject, _) = try await shortTimeoutController(token: "t-\(nonce)")
+        defer { subject.stop() }
+        let token = await subject.regenerateToken()
+        guard case .running(let port) = subject.state else {
+            Issue.record("not running after regenerate: \(subject.state)")
+            return
+        }
+        #expect(try await post(port: port, token: token, body: pingBody).status == 200)
+        try await expectStalledClientCutOff(port: port)
+    }
 }

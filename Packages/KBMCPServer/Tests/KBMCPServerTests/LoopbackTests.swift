@@ -8,9 +8,14 @@ import Testing
 
     /// Starts a server on an ephemeral port and returns it with the bound port.
     private func running(
-        timeout: Duration = MCPHTTPServer.defaultConnectionTimeout
+        timeout: Duration = MCPHTTPServer.defaultConnectionTimeout,
+        tools: [MCPTool]? = nil
     ) async throws -> (MCPHTTPServer, UInt16) {
-        let server = MCPHTTPServer(handler: makeHandler(nonce: nonce), token: token, connectionTimeout: timeout)
+        let server = MCPHTTPServer(
+            handler: makeHandler(nonce: nonce, tools: tools),
+            token: token,
+            connectionTimeout: timeout
+        )
         let state = await server.start(port: 0)
         guard case .running(let port) = state else {
             server.stop()
@@ -112,5 +117,58 @@ import Testing
         #expect(stalled.elapsed < .seconds(3))
         let complete = try await rawExchange(port: port, payload: rawRequest(token: token, body: pingBody))
         #expect(complete.text.hasPrefix("HTTP/1.1 200"))
+    }
+
+    // MARK: - The timeout is a read deadline
+
+    @Test func slowHandlerGetsItsFullReplyAfterTheTimeout() async throws {
+        let (server, port) = try await running(timeout: .milliseconds(300), tools: [slowTool(nonce: nonce)])
+        defer { server.stop() }
+        let msg = UUID().uuidString
+        let reply = try await rawExchange(
+            port: port,
+            payload: rawRequest(token: token, body: try callBody("slow", msg: msg)),
+            deadline: .seconds(8)
+        )
+        #expect(reply.text.hasPrefix("HTTP/1.1 200"))
+        let decoded = try? JSONDecoder().decode(MCPValue.self, from: reply.body)
+        #expect(decoded.map(toolText)?.text == "\(nonce):\(msg)")
+        #expect(reply.sawEOF)
+        #expect(reply.sinceSend >= .milliseconds(900))
+        #expect(reply.sinceSend < .seconds(5))
+    }
+
+    @Test func stalledBodyIsCutOffNearTheTimeout() async throws {
+        let (server, port) = try await running(timeout: .milliseconds(300))
+        defer { server.stop() }
+        let head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(token)\r\n"
+            + "Content-Length: \(Data(pingBody.utf8).count)\r\n\r\n"
+        let partial = Data((head + String(pingBody.prefix(10))).utf8)
+        let stalled = try await rawExchange(port: port, payload: partial)
+        #expect(stalled.closed)
+        #expect(stalled.bytes.isEmpty)
+        #expect(stalled.sinceSend >= .milliseconds(200))
+        #expect(stalled.sinceSend < .milliseconds(1300))
+    }
+
+    @Test func clientLeavingMidHandlerDoesNotStopTheServer() async throws {
+        let entered = TestSignal()
+        let finished = TestSignal()
+        let tool = slowTool(nonce: nonce, entered: entered, finished: finished)
+        let (server, port) = try await running(timeout: .milliseconds(300), tools: [tool])
+        defer { server.stop() }
+
+        let client = try RawClient.connect(port: port)
+        await client.send(rawRequest(token: token, body: try callBody("slow", msg: "gone")))
+        #expect(await entered.wait(within: .seconds(5)))
+        #expect(!finished.isRaised)
+        client.cancel()
+        #expect(await finished.wait(within: .seconds(5)))
+
+        #expect(try await post(port: port, token: token, body: pingBody).status == 200)
+        let msg = UUID().uuidString
+        let again = try await post(port: port, token: token, body: try callBody("slow", msg: msg))
+        #expect(again.status == 200)
+        #expect(toolText(try JSONDecoder().decode(MCPValue.self, from: again.data)).text == "\(nonce):\(msg)")
     }
 }
