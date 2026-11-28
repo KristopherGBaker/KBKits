@@ -198,7 +198,7 @@ public struct MCPSkill: Sendable {
     }
 
     /// The skill's entry on its own, every file it holds in the manifest. The handler publishes
-    /// `MCPRequestHandler.entry(for:)` instead, which accounts for skills nested in this one.
+    /// `SkillTree.entry(for:)` instead, which accounts for skills nested in this one.
     var entry: MCPValue {
         let resources: MCPValue
         switch content {

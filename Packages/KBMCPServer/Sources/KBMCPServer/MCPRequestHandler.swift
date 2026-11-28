@@ -4,9 +4,10 @@ import Foundation
 ///
 /// Speaks JSON-RPC 2.0 and implements `initialize`, `ping`, `tools/list`, `tools/call` and the
 /// `notifications/initialized` no-op; with a resource provider or skills, `resources/list` and
-/// `resources/read`; with skills, the Skills extension's `skills/list` and `skills/get` (SEP-2640),
-/// and `resources/directory/read` when `directoryRead` is declared. It is stateless per request
-/// (no session id), so the HTTP transport can serve any request independently.
+/// `resources/read`; with skills (a fixed array or a live source), the Skills extension's
+/// `skills/list` and `skills/get` (SEP-2640), and `resources/directory/read` when `directoryRead` is
+/// declared. It is stateless per request (no session id), so the HTTP transport can serve any
+/// request independently.
 public final class MCPRequestHandler: Sendable {
     /// Newest first; an unknown or missing requested version negotiates to the first.
     public static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
@@ -22,10 +23,19 @@ public final class MCPRequestHandler: Sendable {
     private let tools: [String: MCPTool]
     private let orderedTools: [MCPTool]
     let resourceProvider: MCPResourceProvider?
-    /// Nil when the Skills extension is not declared.
-    let skills: [MCPSkill]?
+    /// Where each skills request takes its snapshot from; nil when the Skills extension is not
+    /// declared.
+    let skillSource: SkillSource?
     let directoryRead: Bool
     let pageSize: Int
+
+    /// The skills a handler serves.
+    enum SkillSource: Sendable {
+        /// The `skills:` array, checked once, at init.
+        case fixed(SkillTree)
+        /// The `skillSource:` closure, called once per skills request; each result is checked then.
+        case live(@Sendable () async throws -> [MCPSkill])
+    }
 
     /// Tools are listed in the order given. When two share a name, the first one handles calls.
     public convenience init(serverName: String, serverVersion: String, instructions: String, tools: [MCPTool]) {
@@ -35,13 +45,14 @@ public final class MCPRequestHandler: Sendable {
             instructions: instructions,
             tools: tools,
             resources: nil,
-            skills: nil,
+            skillSource: nil,
             skillsDirectoryRead: false,
             pageSize: Self.defaultPageSize
         )
     }
 
-    /// A server with tools and, optionally, resources and skills.
+    /// A server with tools and, optionally, resources and a fixed array of skills. For skills that
+    /// change while the server runs, use the `skillSource:` initializer instead.
     ///
     /// - `resources`: serves `resources/list` and `resources/read` and declares the `resources`
     ///   capability.
@@ -69,18 +80,52 @@ public final class MCPRequestHandler: Sendable {
         skillsDirectoryRead: Bool = false,
         pageSize: Int = MCPRequestHandler.defaultPageSize
     ) throws {
-        try Self.checkTree(of: skills ?? [])
+        let tree = try skills.map(SkillTree.init(checking:))
         self.init(
             checkedServerName: serverName,
             serverVersion: serverVersion,
             instructions: instructions,
             tools: tools,
             resources: resources,
-            skills: skills,
+            skillSource: tree.map(SkillSource.fixed),
             skillsDirectoryRead: skillsDirectoryRead,
             pageSize: pageSize
         )
-        try checkManifestLimits()
+    }
+
+    /// A server whose skills can change while it runs: `skillSource` returns the current skills.
+    ///
+    /// It declares the `io.modelcontextprotocol/skills` extension and `resources` (and `directoryRead`
+    /// with `skillsDirectoryRead`) whatever the source returns, so an empty snapshot is an empty
+    /// catalog. Each `skills/list`, `skills/get`, `resources/list`, `resources/read` and
+    /// `resources/directory/read` calls `skillSource` exactly once and answers entirely from that
+    /// snapshot; `initialize`, `ping` and tools never call it. Each snapshot gets the checks the
+    /// `skills:` initializer applies at init (one tree, the per-skill limits of complete manifests).
+    /// A source that throws, or a snapshot that fails them, answers that request `-32603` with the
+    /// error's text and is reported no other way; the next request takes a fresh snapshot.
+    ///
+    /// A request costs one call of the source plus those checks. Digests are computed when the app
+    /// builds each `MCPSkill`, so returning the same values again costs no rehash.
+    public convenience init(
+        serverName: String,
+        serverVersion: String,
+        instructions: String,
+        tools: [MCPTool],
+        resources: MCPResourceProvider? = nil,
+        skillSource: @escaping @Sendable () async throws -> [MCPSkill],
+        skillsDirectoryRead: Bool = false,
+        pageSize: Int = MCPRequestHandler.defaultPageSize
+    ) {
+        self.init(
+            checkedServerName: serverName,
+            serverVersion: serverVersion,
+            instructions: instructions,
+            tools: tools,
+            resources: resources,
+            skillSource: .live(skillSource),
+            skillsDirectoryRead: skillsDirectoryRead,
+            pageSize: pageSize
+        )
     }
 
     private init(
@@ -89,7 +134,7 @@ public final class MCPRequestHandler: Sendable {
         instructions: String,
         tools: [MCPTool],
         resources: MCPResourceProvider?,
-        skills: [MCPSkill]?,
+        skillSource: SkillSource?,
         skillsDirectoryRead: Bool,
         pageSize: Int
     ) {
@@ -99,9 +144,24 @@ public final class MCPRequestHandler: Sendable {
         self.orderedTools = tools
         self.tools = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         self.resourceProvider = resources
-        self.skills = skills
-        self.directoryRead = skills != nil && skillsDirectoryRead
+        self.skillSource = skillSource
+        self.directoryRead = skillSource != nil && skillsDirectoryRead
         self.pageSize = min(max(1, pageSize), Self.maxPageSize)
+    }
+
+    /// The skills one request is served from. The fixed array was checked at init; a live source is
+    /// called once here, and its result gets the same checks, so a bad snapshot fails only this
+    /// request.
+    func skillTree() async throws -> SkillTree {
+        switch skillSource {
+        case nil:
+            return SkillTree(skills: [])
+        case .fixed(let tree)?:
+            return tree
+        case .live(let source)?:
+            let skills = try await source()
+            return try SkillTree(checking: skills)
+        }
     }
 
     /// Handles one HTTP POST body. Returns the response body, or `nil` when the body held only
@@ -168,13 +228,14 @@ public final class MCPRequestHandler: Sendable {
 
     /// `tools` always; `resources` with a provider or skills; the Skills extension with skills.
     /// Extensions are declared in `initialize`'s `capabilities.extensions`, as SEP-2133 allows for
-    /// the initialization-based protocol versions this handler speaks.
+    /// the initialization-based protocol versions this handler speaks. Decided at init: a live
+    /// source is never called here, so its snapshots cannot change what is declared.
     private var capabilities: MCPValue {
         var capabilities: [String: MCPValue] = ["tools": ["listChanged": false]]
         if servesResources {
             capabilities["resources"] = ["subscribe": false, "listChanged": false]
         }
-        if skills != nil {
+        if skillSource != nil {
             let settings: MCPValue = directoryRead ? ["directoryRead": true] : [:]
             capabilities["extensions"] = [Self.skillsExtension: settings]
         }
