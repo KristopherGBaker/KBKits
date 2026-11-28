@@ -29,6 +29,7 @@ let package = Package(
         .library(name: "KBMarkdown", targets: ["KBMarkdown"]),
         .library(name: "KBMarkdownUI", targets: ["KBMarkdownUI"]),
         .library(name: "KBMCPServer", targets: ["KBMCPServer"]),
+        .library(name: "KBMCPClient", targets: ["KBMCPClient"]),
         .library(name: "KBNotificationKit", targets: ["KBNotificationKit"]),
         .library(name: "KBReadingKit", targets: ["KBReadingKit"])
     ],
@@ -304,6 +305,30 @@ let package = Package(
         ),
         .target(name: "KBMCPServer", path: "Packages/KBMCPServer/Sources/KBMCPServer"),
         .testTarget(name: "KBMCPServerTests", dependencies: ["KBMCPServer"], path: "Packages/KBMCPServer/Tests/KBMCPServerTests"),
+        // KBMCPClient came from an app (Silverpoint) in 1.4.0 and keeps the settings it had there (`.mcpClient`), so moving it
+        // changes no behaviour. KBMCPServer only for the shared wire types (`MCPValue`).
+        .target(
+            name: "KBMCPClient",
+            dependencies: ["KBMCPServer"],
+            path: "Packages/KBMCPClient/Sources/KBMCPClient",
+            swiftSettings: .mcpClient
+        ),
+        // Test-only, and no product contains either: a scripted stdio MCP server (Foundation only) the client suites spawn,
+        // and the support that finds it and fakes OAuth. The test target depends on the executable so it is built beside
+        // the test bundle.
+        .executableTarget(name: "FakeMCPServer", path: "Packages/KBMCPClient/Sources/FakeMCPServer", swiftSettings: .mcpClient),
+        .target(
+            name: "MCPTestSupport",
+            dependencies: ["KBMCPClient"],
+            path: "Packages/KBMCPClient/Sources/MCPTestSupport",
+            swiftSettings: .mcpClient
+        ),
+        .testTarget(
+            name: "KBMCPClientTests",
+            dependencies: ["KBMCPClient", "FakeMCPServer", "MCPTestSupport", "KBMCPServer"],
+            path: "Packages/KBMCPClient/Tests/KBMCPClientTests",
+            swiftSettings: .mcpClient
+        ),
         .target(
             name: "KBMarkdown",
             dependencies: [.product(name: "Markdown", package: "swift-markdown")],
@@ -345,6 +370,16 @@ extension Array where Element == SwiftSetting {
             .enableUpcomingFeature("MemberImportVisibility"),
             .enableUpcomingFeature("InternalImportsByDefault"),
             .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+            .enableUpcomingFeature("InferIsolatedConformances")
+        ]
+    }
+
+    /// KBMCPClient's targets: the settings they had in Silverpoint (no `NonisolatedNonsendingByDefault`, which would change
+    /// where its async code runs).
+    static var mcpClient: [SwiftSetting] {
+        [
+            .swiftLanguageMode(.v6),
+            .enableUpcomingFeature("ExistentialAny"),
             .enableUpcomingFeature("InferIsolatedConformances")
         ]
     }
