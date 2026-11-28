@@ -3,7 +3,7 @@
 KBKits is versioned as one package: every product shares the root package's version. See
 `README.md`, "Releasing".
 
-## Unreleased
+## 1.2.1
 
 ### Fixed
 
