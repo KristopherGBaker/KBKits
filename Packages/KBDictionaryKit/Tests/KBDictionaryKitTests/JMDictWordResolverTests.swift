@@ -1,0 +1,294 @@
+import Foundation
+import Testing
+@testable import KBDictionaryKit
+
+/// `JMDictWordResolver` against a handful of real-shaped entries held in memory, so the suite needs
+/// neither SQLite nor a full JMdict and runs wherever the package builds.
+@Suite("JMDict word resolver")
+struct JMDictWordResolverTests {
+    /// A fixture dictionary: exact form matches over a fixed list, in list order.
+    private struct FixtureStorage: JMDictStorage {
+        let all: [JMDictEntry]
+        var isReady: Bool { true }
+        func entries(matchingForm form: String, limit: Int) -> [JMDictEntry] {
+            Array(all.filter { $0.kanjiForms.contains(form) || $0.kanaForms.contains(form) }.prefix(limit))
+        }
+        func englishGloss(forKatakana form: String) -> String? { nil }
+        func kanaReadings(forForm form: String) -> [String] {
+            entries(matchingForm: form, limit: 9).flatMap(\.kanaForms)
+        }
+        func kanaReadings(forKanjiFormsStartingWith prefix: String, limit: Int) -> [String] { [] }
+        func furiganaSegmentation(form: String, reading: String) -> String? { nil }
+    }
+
+    /// The fixture dictionary, also writing down every form it is asked for.
+    private final class RecordingStorage: JMDictStorage, @unchecked Sendable {
+        private let fixture: FixtureStorage
+        private let lock = NSLock()
+        private var forms: [String] = []
+
+        init(_ entries: [JMDictEntry]) { fixture = FixtureStorage(all: entries) }
+
+        var requestedForms: [String] { lock.withLock { forms } }
+        var isReady: Bool { true }
+        func entries(matchingForm form: String, limit: Int) -> [JMDictEntry] {
+            lock.withLock { forms.append(form) }
+            return fixture.entries(matchingForm: form, limit: limit)
+        }
+        func englishGloss(forKatakana form: String) -> String? { nil }
+        func kanaReadings(forForm form: String) -> [String] { [] }
+        func kanaReadings(forKanjiFormsStartingWith prefix: String, limit: Int) -> [String] { [] }
+        func furiganaSegmentation(form: String, reading: String) -> String? { nil }
+    }
+
+    private struct Row {
+        let kanji: String?
+        let kana: String
+        let pos: String
+        let gloss: String
+    }
+
+    private static func entries(_ rows: [Row]) -> [JMDictEntry] {
+        rows.enumerated().map { index, row in
+            JMDictEntry(id: index, kanjiForms: row.kanji.map { [$0] } ?? [], kanaForms: [row.kana],
+                        senses: [JMDictSense(pos: [row.pos], glosses: [row.gloss])])
+        }
+    }
+
+    private static func resolver(_ rows: [Row]) -> JMDictWordResolver {
+        JMDictWordResolver(store: JMDictStore(storage: FixtureStorage(all: entries(rows))))
+    }
+
+    private static let rows: [Row] = [
+        Row(kanji: "地球", kana: "ちきゅう", pos: "n", gloss: "Earth"),
+        Row(kanji: "温暖", kana: "おんだん", pos: "adj-na", gloss: "warm"),
+        Row(kanji: "化", kana: "か", pos: "suf", gloss: "-ization"),
+        Row(kanji: "地球温暖化", kana: "ちきゅうおんだんか", pos: "n", gloss: "global warming"),
+        Row(kanji: "読む", kana: "よむ", pos: "v5m", gloss: "to read"),
+        Row(kanji: "売れる", kana: "うれる", pos: "v1", gloss: "to sell well"),
+        Row(kanji: "際", kana: "きわ", pos: "n", gloss: "edge"),
+        Row(kanji: "際", kana: "さい", pos: "n", gloss: "occasion"),
+        Row(kanji: "羽", kana: "は", pos: "n", gloss: "feather"),
+        Row(kanji: nil, kana: "は", pos: "prt", gloss: "topic marker"),
+        Row(kanji: "今日", kana: "きょう", pos: "n", gloss: "today"),
+        Row(kanji: "今日は", kana: "こんにちは", pos: "int", gloss: "hello"),
+        Row(kanji: "成る", kana: "なる", pos: "v5r", gloss: "to become"),
+        Row(kanji: "梨", kana: "なる", pos: "n", gloss: "decoy"),
+        Row(kanji: nil, kana: "かねない", pos: "exp", gloss: "quite capable of"),
+        Row(kanji: "鐘", kana: "かね", pos: "n", gloss: "bell"),
+        Row(kanji: "本", kana: "ほん", pos: "n", gloss: "book"),
+        Row(kanji: "球", kana: "きゅう", pos: "n", gloss: "ball"),
+        Row(kanji: "購買", kana: "こうばい", pos: "n", gloss: "purchase"),
+        Row(kanji: "意欲", kana: "いよく", pos: "n", gloss: "will"),
+        Row(kanji: nil, kana: "に", pos: "prt", gloss: "at"),
+        Row(kanji: nil, kana: "から", pos: "prt", gloss: "from"),
+        Row(kanji: nil, kana: "と", pos: "prt", gloss: "and"),
+        Row(kanji: nil, kana: "だ", pos: "cop", gloss: "be"),
+        Row(kanji: "体", kana: "からだ", pos: "n", gloss: "body"),
+        Row(kanji: nil, kana: "にあたって", pos: "exp", gloss: "on the occasion of"),
+        Row(kanji: nil, kana: "からといって", pos: "exp", gloss: "just because"),
+        Row(kanji: "当たる", kana: "あたる", pos: "v5r", gloss: "to hit"),
+        // 或る before 有る, so 有る coming first is the ranking's doing, not the fixture's order.
+        Row(kanji: "或る", kana: "ある", pos: "adj-pn", gloss: "a certain"),
+        Row(kanji: "有る", kana: "ある", pos: "v5r-i", gloss: "to exist"),
+        Row(kanji: "見る", kana: "みる", pos: "v1", gloss: "to see")
+    ]
+
+    private let resolver = Self.resolver(Self.rows)
+
+    private static func tokens(_ pieces: [(String, String?)]) -> [JMDictWordResolver.Token] {
+        pieces.map { JMDictWordResolver.Token(surface: $0.0, reading: $0.1) }
+    }
+
+    private static func firstGlosses(_ entries: [JMDictEntry]) -> [String]? { entries.first?.senses.first?.glosses }
+
+    // MARK: - Compounds
+
+    @Test("Any part of a compound opens the whole word, with its parts")
+    func anyPartOfACompoundOpensTheWholeWord() throws {
+        let sentence = Self.tokens([("地球", "ちきゅう"), ("温暖", "おんだん"), ("化", "か"), ("は", nil)])
+        for index in 0..<3 {
+            let match = try #require(resolver.resolve(sentence, tapped: index))
+            #expect(match.form == "地球温暖化")
+            #expect(Self.firstGlosses(match.entries) == ["global warming"])
+            #expect(match.tokenRange == 0..<3)
+            #expect(match.parts.map(\.form) == ["地球", "温暖", "化"])
+            #expect(match.parts.map(\.tokenRange) == [0..<1, 1..<2, 2..<3])
+            #expect(match.parts.map { Self.firstGlosses($0.entries) } == [["Earth"], ["warm"], ["-ization"]])
+        }
+    }
+
+    @Test("は after a compound is the particle, not 羽")
+    func particleAfterACompoundIsTheParticle() throws {
+        let sentence = Self.tokens([("地球", "ちきゅう"), ("温暖", "おんだん"), ("化", "か"), ("は", nil)])
+        let match = try #require(resolver.resolve(sentence, tapped: 3))
+        #expect(match.tokenRange == 3..<4)
+        let first = try #require(match.entries.first)
+        #expect(first.kanjiForms.isEmpty)
+        #expect(first.senses.first?.glosses == ["topic marker"])
+        let feather = try #require(match.entries.firstIndex { $0.kanjiForms == ["羽"] })
+        #expect(feather > 0)
+    }
+
+    @Test("A compound with no entry gives the tapped part")
+    func compoundWithNoEntryGivesTheTappedPart() throws {
+        let sentence = Self.tokens([("購買", nil), ("意欲", nil)])
+        let first = try #require(resolver.resolve(sentence, tapped: 0))
+        #expect(first.form == "購買")
+        #expect(first.tokenRange == 0..<1)
+        #expect(first.parts == [])
+        let second = try #require(resolver.resolve(sentence, tapped: 1))
+        #expect(second.form == "意欲")
+        #expect(second.tokenRange == 1..<2)
+        #expect(second.parts == [])
+    }
+
+    // MARK: - Conjugation and grammar
+
+    @Test("Conjugation is undone across tokens")
+    func undoesConjugationAcrossTokens() throws {
+        let read = Self.tokens([("本", "ほん"), ("を", nil), ("読ん", "よ"), ("で", nil), ("いる", nil)])
+        let verb = try #require(resolver.resolve(read, tapped: 2))
+        #expect(verb.form == "読む")
+        #expect(verb.tokenRange == 2..<4)
+        #expect(Self.firstGlosses(verb.entries) == ["to read"])
+        #expect(verb.parts == [])
+        let book = try #require(resolver.resolve(read, tapped: 0))
+        #expect(book.form == "本")
+        #expect(book.tokenRange == 0..<1)
+
+        let became = Self.tokens([("なっ", nil), ("た", nil)])
+        let stem = try #require(resolver.resolve(became, tapped: 0))
+        #expect(stem.form == "なる")
+        #expect(Self.firstGlosses(stem.entries) == ["to become"], "not the 梨 decoy")
+    }
+
+    @Test("The reading in context chooses between homographs")
+    func readingChoosesBetweenHomographs() throws {
+        let occasion = try #require(resolver.resolve(Self.tokens([("際", "さい"), ("は", nil)]), tapped: 0))
+        #expect(occasion.entries.map { $0.senses.first?.glosses ?? [] } == [["occasion"], ["edge"]])
+        let edge = try #require(resolver.resolve(Self.tokens([("際", "きわ"), ("は", nil)]), tapped: 0))
+        #expect(edge.entries.map { $0.senses.first?.glosses ?? [] } == [["edge"], ["occasion"]])
+    }
+
+    @Test("A particle does not end a kanji word: 今日 + は is not こんにちは")
+    func particleDoesNotEndAKanjiWord() throws {
+        let match = try #require(resolver.resolve(Self.tokens([("今日", "きょう"), ("は", nil)]), tapped: 0))
+        #expect(Self.firstGlosses(match.entries) == ["today"])
+        #expect(match.tokenRange == 0..<1)
+    }
+
+    @Test("Kana grammar is an entry, but a noun spelled by kana neighbours is not")
+    func kanaGrammarIsAnEntryButKanaNounsAreNot() throws {
+        let capable = try #require(resolver.resolve(Self.tokens([("かね", nil), ("ない", nil)]), tapped: 0))
+        #expect(capable.form == "かねない")
+        #expect(capable.tokenRange == 0..<2)
+
+        let occasion = Self.tokens([("に", nil), ("あたっ", nil), ("て", nil)])
+        for index in 0..<3 {
+            let match = try #require(resolver.resolve(occasion, tapped: index))
+            #expect(match.form == "にあたって")
+            #expect(match.tokenRange == 0..<3)
+        }
+
+        let because = Self.tokens([("から", nil), ("と", nil), ("いっ", nil), ("て", nil)])
+        for index in [0, 2] {
+            let match = try #require(resolver.resolve(because, tapped: index))
+            #expect(match.form == "からといって")
+            #expect(match.tokenRange == 0..<4)
+        }
+
+        let from = try #require(resolver.resolve(Self.tokens([("から", nil), ("だ", nil)]), tapped: 0))
+        #expect(from.form == "から")
+        #expect(from.entries.first?.senses.first?.pos == ["prt"])
+        #expect(from.tokenRange == 0..<1)
+        #expect(!from.entries.contains { $0.kanjiForms == ["体"] })
+    }
+
+    // MARK: - Nothing invented
+
+    @Test("No entry means no resolution")
+    func noEntryMeansNoResolution() {
+        #expect(resolver.resolve(Self.tokens([("球読", nil)]), tapped: 0) == nil)
+
+        let empty = JMDictWordResolver(store: JMDictStore(storage: EmptyJMDictStorage()))
+        let sentence = Self.tokens([("地球", "ちきゅう"), ("温暖", "おんだん"), ("化", "か"), ("は", nil)])
+        for index in sentence.indices {
+            #expect(empty.resolve(sentence, tapped: index) == nil)
+        }
+
+        let comma = Self.tokens([("地球", "ちきゅう"), ("、", nil), ("温暖", "おんだん")])
+        #expect(resolver.resolve(comma, tapped: 1) == nil)
+        #expect(resolver.resolve(comma, tapped: -1) == nil)
+        #expect(resolver.resolve(comma, tapped: comma.count) == nil)
+        #expect(resolver.resolve([], tapped: 0) == nil)
+    }
+
+    @Test("Punctuation and spaces end a run", arguments: ["、", " "])
+    func wordsStopAtPunctuationAndSpaces(separator: String) throws {
+        let split = Self.tokens([("地球", "ちきゅう"), (separator, nil), ("温暖", "おんだん"), ("化", "か")])
+        let earth = try #require(resolver.resolve(split, tapped: 0))
+        #expect(earth.form == "地球")
+        #expect(earth.tokenRange == 0..<1)
+        let warm = try #require(resolver.resolve(split, tapped: 2))
+        #expect(warm.form != "地球温暖化")
+        #expect(warm.tokenRange.lowerBound >= 2 && warm.tokenRange.upperBound <= 4)
+    }
+
+    // MARK: - Token fields
+
+    @Test("The lemma reaches the dictionary form")
+    func lemmaReachesTheDictionaryForm() throws {
+        let seen = try #require(resolver.resolve([.init(surface: "見", reading: "み", lemma: "見る")], tapped: 0))
+        #expect(seen.form == "見る")
+        #expect(Self.firstGlosses(seen.entries) == ["to see"])
+        #expect(resolver.resolve([.init(surface: "見", reading: "み")], tapped: 0) == nil)
+    }
+
+    @Test("The part of speech ranks entries", arguments: [nil, "連体詞", "adj-pn", "連体詞,*,*,*"] as [String?])
+    func partOfSpeechRanksEntries(partOfSpeech: String?) throws {
+        let match = try #require(resolver.resolve([.init(surface: "ある", partOfSpeech: partOfSpeech)], tapped: 0))
+        #expect(match.entries.map(\.kanjiForms) == (partOfSpeech == nil ? [["有る"], ["或る"]] : [["或る"], ["有る"]]))
+    }
+
+    @Test("The reading beats the part of speech, which beats dictionary order")
+    func readingThenPartOfSpeechThenDictionaryOrder() throws {
+        let resolver = Self.resolver([
+            Row(kanji: "上手", kana: "うわて", pos: "n", gloss: "B wrong"),
+            Row(kanji: "上手", kana: "うわて", pos: "adj-na", gloss: "B right"),
+            Row(kanji: "上手", kana: "じょうず", pos: "n", gloss: "A wrong"),
+            Row(kanji: "上手", kana: "じょうず", pos: "adj-na", gloss: "A right")
+        ])
+        let glosses: (JMDictWordResolver.Resolution) -> [String] = {
+            $0.entries.compactMap(\.senses.first?.glosses.first)
+        }
+        let read = try #require(resolver.resolve([.init(surface: "上手", reading: "じょうず", partOfSpeech: "形状詞")],
+                                                 tapped: 0))
+        #expect(glosses(read) == ["A right", "A wrong", "B right", "B wrong"])
+        let unread = try #require(resolver.resolve([.init(surface: "上手", partOfSpeech: "形状詞")], tapped: 0))
+        #expect(glosses(unread) == ["B right", "A right", "B wrong", "A wrong"])
+        let katakana = try #require(resolver.resolve([.init(surface: "上手", reading: "ジョウズ", partOfSpeech: "adj-na")],
+                                                     tapped: 0))
+        #expect(glosses(katakana) == ["A right", "A wrong", "B right", "B wrong"])
+    }
+
+    // MARK: - Bounds
+
+    @Test("Lookups are bounded in length and in tokens before the tap")
+    func lookupsAreBounded() throws {
+        let surfaces = ["一二", "三四", "五六", "七八", "九十", "百千", "万億", "兆京", "上下", "左右"]
+        let storage = RecordingStorage(Self.entries([
+            Row(kanji: surfaces[4...8].joined(), kana: "ながい", pos: "n", gloss: "ten characters"),
+            Row(kanji: surfaces[3...8].joined(), kana: "もっとながい", pos: "n", gloss: "twelve characters")
+        ]))
+        let resolver = JMDictWordResolver(store: JMDictStore(storage: storage))
+        let match = try #require(resolver.resolve(surfaces.map { .init(surface: $0) }, tapped: 8))
+        #expect(match.tokenRange == 4..<9)
+        #expect(JMDictWordResolver.maximumLength == 12)
+        #expect(JMDictWordResolver.maximumTokensBefore == 4)
+        let forms = storage.requestedForms
+        #expect(!forms.isEmpty)
+        #expect(forms.allSatisfy { $0.count <= JMDictWordResolver.maximumLength })
+        #expect(!forms.contains { form in surfaces[0...3].contains { form.contains($0) } })
+    }
+}
