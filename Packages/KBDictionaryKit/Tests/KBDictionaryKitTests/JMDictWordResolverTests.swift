@@ -2,52 +2,53 @@ import Foundation
 import Testing
 @testable import KBDictionaryKit
 
+/// A fixture dictionary: exact form matches over a fixed list, in list order.
+private struct FixtureStorage: JMDictStorage {
+    let all: [JMDictEntry]
+    var isReady: Bool { true }
+    func entries(matchingForm form: String, limit: Int) -> [JMDictEntry] {
+        Array(all.filter { $0.kanjiForms.contains(form) || $0.kanaForms.contains(form) }.prefix(limit))
+    }
+    func englishGloss(forKatakana form: String) -> String? { nil }
+    func kanaReadings(forForm form: String) -> [String] {
+        entries(matchingForm: form, limit: 9).flatMap(\.kanaForms)
+    }
+    func kanaReadings(forKanjiFormsStartingWith prefix: String, limit: Int) -> [String] { [] }
+    func furiganaSegmentation(form: String, reading: String) -> String? { nil }
+}
+
+/// The fixture dictionary, also writing down every form it is asked for.
+private final class RecordingStorage: JMDictStorage, @unchecked Sendable {
+    private let fixture: FixtureStorage
+    private let lock = NSLock()
+    private var forms: [String] = []
+
+    init(_ entries: [JMDictEntry]) { fixture = FixtureStorage(all: entries) }
+
+    var requestedForms: [String] { lock.withLock { forms } }
+    var isReady: Bool { true }
+    func entries(matchingForm form: String, limit: Int) -> [JMDictEntry] {
+        lock.withLock { forms.append(form) }
+        return fixture.entries(matchingForm: form, limit: limit)
+    }
+    func englishGloss(forKatakana form: String) -> String? { nil }
+    func kanaReadings(forForm form: String) -> [String] { [] }
+    func kanaReadings(forKanjiFormsStartingWith prefix: String, limit: Int) -> [String] { [] }
+    func furiganaSegmentation(form: String, reading: String) -> String? { nil }
+}
+
+/// One fixture entry: an optional kanji form, a kana form, one part of speech and one gloss.
+private struct Row {
+    let kanji: String?
+    let kana: String
+    let pos: String
+    let gloss: String
+}
+
 /// `JMDictWordResolver` against a handful of real-shaped entries held in memory, so the suite needs
 /// neither SQLite nor a full JMdict and runs wherever the package builds.
 @Suite("JMDict word resolver")
 struct JMDictWordResolverTests {
-    /// A fixture dictionary: exact form matches over a fixed list, in list order.
-    private struct FixtureStorage: JMDictStorage {
-        let all: [JMDictEntry]
-        var isReady: Bool { true }
-        func entries(matchingForm form: String, limit: Int) -> [JMDictEntry] {
-            Array(all.filter { $0.kanjiForms.contains(form) || $0.kanaForms.contains(form) }.prefix(limit))
-        }
-        func englishGloss(forKatakana form: String) -> String? { nil }
-        func kanaReadings(forForm form: String) -> [String] {
-            entries(matchingForm: form, limit: 9).flatMap(\.kanaForms)
-        }
-        func kanaReadings(forKanjiFormsStartingWith prefix: String, limit: Int) -> [String] { [] }
-        func furiganaSegmentation(form: String, reading: String) -> String? { nil }
-    }
-
-    /// The fixture dictionary, also writing down every form it is asked for.
-    private final class RecordingStorage: JMDictStorage, @unchecked Sendable {
-        private let fixture: FixtureStorage
-        private let lock = NSLock()
-        private var forms: [String] = []
-
-        init(_ entries: [JMDictEntry]) { fixture = FixtureStorage(all: entries) }
-
-        var requestedForms: [String] { lock.withLock { forms } }
-        var isReady: Bool { true }
-        func entries(matchingForm form: String, limit: Int) -> [JMDictEntry] {
-            lock.withLock { forms.append(form) }
-            return fixture.entries(matchingForm: form, limit: limit)
-        }
-        func englishGloss(forKatakana form: String) -> String? { nil }
-        func kanaReadings(forForm form: String) -> [String] { [] }
-        func kanaReadings(forKanjiFormsStartingWith prefix: String, limit: Int) -> [String] { [] }
-        func furiganaSegmentation(form: String, reading: String) -> String? { nil }
-    }
-
-    private struct Row {
-        let kanji: String?
-        let kana: String
-        let pos: String
-        let gloss: String
-    }
-
     private static func entries(_ rows: [Row]) -> [JMDictEntry] {
         rows.enumerated().map { index, row in
             JMDictEntry(id: index, kanjiForms: row.kanji.map { [$0] } ?? [], kanaForms: [row.kana],
@@ -156,6 +157,15 @@ struct JMDictWordResolverTests {
         let book = try #require(resolver.resolve(read, tapped: 0))
         #expect(book.form == "本")
         #expect(book.tokenRange == 0..<1)
+
+        // The package README's example.
+        let example: [JMDictWordResolver.Token] = [
+            .init(surface: "本", reading: "ほん"), .init(surface: "を"),
+            .init(surface: "読ん", reading: "よ", partOfSpeech: "動詞"), .init(surface: "で")
+        ]
+        let documented = try #require(resolver.resolve(example, tapped: 2))
+        #expect(documented.form == "読む")
+        #expect(documented.tokenRange == 2..<4)
 
         let became = Self.tokens([("なっ", nil), ("た", nil)])
         let stem = try #require(resolver.resolve(became, tapped: 0))
