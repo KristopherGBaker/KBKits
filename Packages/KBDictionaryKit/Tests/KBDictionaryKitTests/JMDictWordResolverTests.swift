@@ -92,7 +92,19 @@ struct JMDictWordResolverTests {
         // 或る before 有る, so 有る coming first is the ranking's doing, not the fixture's order.
         Row(kanji: "或る", kana: "ある", pos: "adj-pn", gloss: "a certain"),
         Row(kanji: "有る", kana: "ある", pos: "v5r-i", gloss: "to exist"),
-        Row(kanji: "見る", kana: "みる", pos: "v1", gloss: "to see")
+        Row(kanji: "見る", kana: "みる", pos: "v1", gloss: "to see"),
+        // Verbs a conjugated form can't tell apart without its reading. Where two share a spelling, the
+        // one a careless ranking would pick comes first.
+        Row(kanji: "通う", kana: "かよう", pos: "v5u", gloss: "to commute"),
+        Row(kanji: "通る", kana: "とおる", pos: "v5r", gloss: "to pass through"),
+        Row(kanji: "行く", kana: "いく", pos: "v5k-s", gloss: "to go"),
+        Row(kanji: "行う", kana: "おこなう", pos: "v5u", gloss: "to carry out"),
+        Row(kanji: "開く", kana: "ひらく", pos: "v5k", gloss: "to open out"),
+        Row(kanji: "開く", kana: "あく", pos: "v5k", gloss: "to open"),
+        Row(kanji: "降る", kana: "くだる", pos: "v5r", gloss: "to descend"),
+        Row(kanji: "降る", kana: "ふる", pos: "v5r", gloss: "to fall"),
+        Row(kanji: "空く", kana: "すく", pos: "v5k", gloss: "to be uncrowded"),
+        Row(kanji: "空く", kana: "あく", pos: "v5k", gloss: "to become vacant")
     ]
 
     private let resolver = Self.resolver(Self.rows)
@@ -307,5 +319,80 @@ struct JMDictWordResolverTests {
         #expect(unmatched.resolve(surfaces.map { .init(surface: $0) }, tapped: 4) == nil)
         #expect(middle.requestedForms.contains { $0.count == 12 })
         #expect(middle.requestedForms.allSatisfy { $0.count <= 12 })
+    }
+}
+
+// MARK: - Conjugated forms and the scope of a part of speech
+
+extension JMDictWordResolverTests {
+    /// A stem token, its reading with okurigana, and the verb that reading means.
+    struct Conjugated: Sendable, CustomTestStringConvertible {
+        let stem: String
+        let reading: String
+        let form: String
+        let gloss: String
+        var testDescription: String { "\(stem) read \(reading) is \(form) (\(gloss))" }
+    }
+
+    @Test("The reading picks the verb behind a conjugated form", arguments: [
+        Conjugated(stem: "通っ", reading: "かよっ", form: "通う", gloss: "to commute"),
+        Conjugated(stem: "通っ", reading: "とおっ", form: "通る", gloss: "to pass through"),
+        Conjugated(stem: "行っ", reading: "おこなっ", form: "行う", gloss: "to carry out"),
+        Conjugated(stem: "行っ", reading: "いっ", form: "行く", gloss: "to go"),
+        Conjugated(stem: "開い", reading: "あい", form: "開く", gloss: "to open"),
+        Conjugated(stem: "開い", reading: "ひらい", form: "開く", gloss: "to open out"),
+        Conjugated(stem: "降っ", reading: "ふっ", form: "降る", gloss: "to fall"),
+        Conjugated(stem: "空い", reading: "すい", form: "空く", gloss: "to be uncrowded"),
+        Conjugated(stem: "空い", reading: "あい", form: "空く", gloss: "to become vacant"),
+        Conjugated(stem: "行っ", reading: "オコナッ", form: "行う", gloss: "to carry out")
+    ])
+    func readingPicksTheVerbBehindAConjugatedForm(_ verb: Conjugated) throws {
+        let match = try #require(resolver.resolve(Self.tokens([(verb.stem, verb.reading), ("た", nil)]), tapped: 0))
+        #expect(match.form == verb.form)
+        #expect(match.tokenRange == 0..<2)
+        #expect(Self.firstGlosses(match.entries) == [verb.gloss])
+        #expect(match.entries.count >= 2, "the other verbs follow, ranked")
+    }
+
+    @Test("Without a reading, the most specific deinflection still comes first")
+    func conjugatedFormWithoutAReadingKeepsTheDeinflectorsOrder() throws {
+        let went = try #require(resolver.resolve(Self.tokens([("行っ", nil), ("た", nil)]), tapped: 0))
+        #expect(went.form == "行く")
+        #expect(went.entries.map(\.kanjiForms) == [["行く"], ["行う"]])
+        let passed = try #require(resolver.resolve(Self.tokens([("通っ", nil), ("た", nil)]), tapped: 0))
+        #expect(passed.form == "通う")
+        #expect(passed.entries.map(\.kanjiForms) == [["通う"], ["通る"]])
+        // A reading that is only the kanji's (よ for 読ん) still works, as does a whole conjugated token.
+        let read = try #require(resolver.resolve(Self.tokens([("読ん", "よ"), ("で", nil)]), tapped: 0))
+        #expect(read.form == "読む")
+        let fell = try #require(resolver.resolve(Self.tokens([("降った", "ふった")]), tapped: 0))
+        #expect(Self.firstGlosses(fell.entries) == ["to fall"])
+    }
+
+    @Test("A lemma's reading is compared without the surface's okurigana")
+    func lemmaReadingDropsTheOkurigana() throws {
+        let opened = try #require(resolver.resolve([.init(surface: "開い", reading: "ひらい", lemma: "開く")], tapped: 0))
+        #expect(opened.form == "開く")
+        #expect(Self.firstGlosses(opened.entries) == ["to open out"])
+        let vacant = try #require(resolver.resolve([.init(surface: "開い", reading: "あい", lemma: "開く")], tapped: 0))
+        #expect(Self.firstGlosses(vacant.entries) == ["to open"])
+    }
+
+    @Test("A part of speech does not rank a compound", arguments: [nil, "名詞", "n", "形状詞", "adj-na"] as [String?])
+    func partOfSpeechDoesNotRankACompound(partOfSpeech: String?) throws {
+        let resolver = Self.resolver([
+            Row(kanji: "日本語", kana: "にほんご", pos: "adj-na", gloss: "listed first"),
+            Row(kanji: "日本語", kana: "にほんご", pos: "n", gloss: "listed second")
+        ])
+        let sentence = [
+            JMDictWordResolver.Token(surface: "日本", reading: "にほん", partOfSpeech: partOfSpeech),
+            JMDictWordResolver.Token(surface: "語", reading: "ご", partOfSpeech: partOfSpeech)
+        ]
+        for index in sentence.indices {
+            let match = try #require(resolver.resolve(sentence, tapped: index))
+            #expect(match.form == "日本語")
+            #expect(match.tokenRange == 0..<2)
+            #expect(match.entries.compactMap(\.senses.first?.glosses.first) == ["listed first", "listed second"])
+        }
     }
 }
