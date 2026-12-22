@@ -288,7 +288,14 @@ struct JMDictWordResolverTests {
         #expect(JMDictWordResolver.maximumTokensBefore == 4)
         let forms = storage.requestedForms
         #expect(!forms.isEmpty)
-        #expect(forms.allSatisfy { $0.count <= JMDictWordResolver.maximumLength })
+        #expect(forms.allSatisfy { $0.count <= 12 })
         #expect(!forms.contains { form in surfaces[0...3].contains { form.contains($0) } })
+
+        // Tapped mid-sentence, twenty characters of neighbours are in reach; still no form over 12.
+        let middle = RecordingStorage([])
+        let unmatched = JMDictWordResolver(store: JMDictStore(storage: middle))
+        #expect(unmatched.resolve(surfaces.map { .init(surface: $0) }, tapped: 4) == nil)
+        #expect(middle.requestedForms.contains { $0.count == 12 })
+        #expect(middle.requestedForms.allSatisfy { $0.count <= 12 })
     }
 }
