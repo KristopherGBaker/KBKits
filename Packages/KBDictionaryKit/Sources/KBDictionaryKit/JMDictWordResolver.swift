@@ -4,8 +4,8 @@ import Foundation
 ///
 /// A tokenizer cuts text finer than a dictionary does (地球・温暖・化, 読ん・で), so the longest entry
 /// covering the tapped token wins, with conjugation undone across tokens, the way a pop-up dictionary
-/// works. The reading in context then ranks entries that share a form (際 read さい, not きわ), and the
-/// token's part of speech, when given, ranks them further.
+/// works. The reading in context then ranks entries that share a form (際 read さい, not きわ), and a
+/// token's part of speech, when given, ranks the entries of that token's own word further.
 ///
 /// Only the dictionary decides: when no entry matches, ``resolve(_:tapped:)`` returns `nil` rather
 /// than a meaning pieced together from the kanji. Lookups go through ``JMDictStore``, so a store

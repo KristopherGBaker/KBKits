@@ -12,10 +12,12 @@ KBKits is versioned as one package: every product shares the root package's vers
   the lemma and the part of speech) and the tapped index. It returns a `Resolution`: the dictionary form matched,
   the entries best first, the token range covered and, for a compound, each `Part` with its own entries. The
   longest entry covering the tapped token wins, so any token of 地球温暖化 opens the compound. Conjugation is undone
-  across tokens through `JMDictStore.lookup(deinflecting:)` (読ん + で is 読む), and the reading in context ranks
+  across tokens through `Deinflector` (読ん + で is 読む), with every candidate verb ranked by the reading less its
+  okurigana (通った read とおった is 通る, 行った read おこなった is 行う), and the reading in context ranks
   homographs (際 read さい). A particle does not end a kanji-led match (今日 + は is not こんにちは), and kana grammar
   such as にあたって is matched while kana neighbours that only spell a noun are not. The part of speech, as an
-  IPADIC or UniDic label or a JMdict code, ranks entries after the reading. Lookups are bounded at 12 characters
+  IPADIC or UniDic label or a JMdict code, ranks the entries of a token's own word (alone or conjugated) after the
+  reading; a compound or kana phrase over several tokens ignores it. Lookups are bounded at 12 characters
   and 4 tokens before the tap. When the dictionary has no entry the result is `nil`; nothing is pieced together
   from kanji. Additive: no existing symbol changes. See `Packages/KBDictionaryKit/README.md`.
 

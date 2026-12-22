@@ -115,7 +115,9 @@ if let match = resolver.resolve(tokens, tapped: 2) {
 - `Token`: `surface` (the text as written), and optionally `reading` (in context, hiragana or katakana),
   `lemma` (the tokenizer's dictionary form, tried first) and `partOfSpeech` (an IPADIC or UniDic label, of which
   only the top level counts: 名詞, 代名詞, 動詞, 形容詞, 形状詞 or 形容動詞, 副詞, 連体詞, 接続詞, 感動詞, 助詞,
-  助動詞, 接頭詞 or 接頭辞, 接尾辞; or a JMdict code such as `v5r` or `adj-pn`).
+  助動詞, 接頭詞 or 接頭辞, 接尾辞; or a JMdict code such as `v5r` or `adj-pn`). The part of speech describes the
+  token's own word, so it ranks a match on that token alone and a conjugated form the token starts, but not an
+  exact match over several tokens (a compound or a kana phrase).
 - `Resolution`: `form` (the dictionary form matched: 地球温暖化 for any of its tokens, 読む for 読ん + で, なる for
   なっ), `entries` (never empty, best first), `tokenRange` (indices into your array, always holding the tapped
   index) and `parts`.
@@ -130,9 +132,11 @@ How it matches:
   sent to the dictionary is longer than `maximumLength` (12) characters, so a tap costs a bounded number of
   lookups however long the sentence.
 - **The longest entry wins**, as long as it reaches into the tapped token.
-- **Conjugation is undone by `lookup(deinflecting:)`**, so the rules live only in `Deinflector`. A match must be
-  a verb or い-adjective (v1, v5, vk, vz, adj-i) whose kanji form starts with the text's first character, so a
-  noun followed by kana is not read as a conjugated word.
+- **Conjugation is undone by `Deinflector`**, so the rules live only there. Every candidate base form is looked
+  up, not just the first that hits, because an ending such as った fits several verbs: 通った is 通う or 通る, 行った
+  is 行く or 行う, and only the reading tells them apart. A match must be a verb or い-adjective (v1, v5, vk, vz,
+  adj-i) whose kanji form starts with the text's first character, so a noun followed by kana is not read as a
+  conjugated word. Without a reading, the most specific candidate comes first (行った is 行く).
 - **A particle does not end a kanji-led match** (は が を に で も と へ や の): 今日 + は stays 今日 and is not
   こんにちは.
 - **Kana grammar is an entry, kana nouns are not.** A run starting in kana matches only entries of 3 or more
@@ -148,8 +152,11 @@ How it ranks `entries`, each rule breaking ties in the one before:
 
 1. **The reading in context**: 際 read さい puts "occasion" before "edge", whatever the dictionary's order.
    Katakana and hiragana compare equal. For a conjugated stem or a lemma the token's reading need only start
-   the entry's (読ん read よ fits よむ).
-2. **The part of speech**, for one token or a conjugated word: ある tagged 連体詞 or `adj-pn` puts 或る first.
+   the entry's, once the kana the surface ends with are taken off it: 行っ read おこなっ is compared as おこな and
+   fits おこなう, not いく; 降っ read ふっ fits ふる, not くだる. A reading of the kanji alone (読ん read よ) is used
+   as it is.
+2. **The part of speech**, for one token or a conjugated word: ある tagged 連体詞 or `adj-pn` puts 或る first. A
+   compound or kana phrase over several tokens skips this rule, since no one token's tag describes it.
 3. **For a plain-kana form, the everyday word**: the kanji it is usually written with when written at all (ある
    as 有る, なる as 成る), then function words (は is the particle, not 羽), then kana-only entries.
 4. **Dictionary order.**
