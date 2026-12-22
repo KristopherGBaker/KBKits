@@ -91,6 +91,78 @@ Value types: `JMDictEntry` (`id`, `kanjiForms`, `kanaForms`, `senses`, plus `hea
 `primaryReading`), `JMDictSense` (`pos`, `glosses`), `FuriganaSpan` (`range` over characters, `kana`), and
 `JmdictFuriganaParser`, which parses the dataset's `kanji|reading|segmentation` lines.
 
+## Resolving a tapped word: `JMDictWordResolver`
+
+A tokenizer cuts text finer than a dictionary does (地球・温暖・化, 読ん・で). When a learner taps one token,
+`JMDictWordResolver` finds the entries they mean, the way a pop-up dictionary does: the longest entry covering
+the tapped token, with conjugation undone across tokens, ranked by the reading in context.
+
+```swift
+let resolver = JMDictWordResolver(store: words)
+let tokens: [JMDictWordResolver.Token] = [
+    .init(surface: "本", reading: "ほん"), .init(surface: "を"),
+    .init(surface: "読ん", reading: "よ", partOfSpeech: "動詞"), .init(surface: "で"),
+]
+if let match = resolver.resolve(tokens, tapped: 2) {
+    print(match.form, match.tokenRange)       // 読む 2..<4
+    print(match.entries.first?.senses.first?.glosses ?? [])
+}
+```
+
+`resolve(_:tapped:)` takes the sentence as plain tokens and the tapped index, and returns a `Resolution`, or
+`nil`.
+
+- `Token`: `surface` (the text as written), and optionally `reading` (in context, hiragana or katakana),
+  `lemma` (the tokenizer's dictionary form, tried first) and `partOfSpeech` (an IPADIC or UniDic label, of which
+  only the top level counts: 名詞, 代名詞, 動詞, 形容詞, 形状詞 or 形容動詞, 副詞, 連体詞, 接続詞, 感動詞, 助詞,
+  助動詞, 接頭詞 or 接頭辞, 接尾辞; or a JMdict code such as `v5r` or `adj-pn`). The part of speech describes the
+  token's own word, so it ranks a match on that token alone and a conjugated form the token starts, but not an
+  exact match over several tokens (a compound or a kana phrase).
+- `Resolution`: `form` (the dictionary form matched: 地球温暖化 for any of its tokens, 読む for 読ん + で, なる for
+  なっ), `entries` (never empty, best first), `tokenRange` (indices into your array, always holding the tapped
+  index) and `parts`.
+- `Part`: for a compound, one word it is made of, with its own `form`, `tokenRange` and `entries`. `parts` is
+  filled only when two or more kanji or katakana tokens in the match each have an entry of their own, so 地球温暖化
+  lists 地球, 温暖 and 化, and 読ん + で lists nothing.
+
+How it matches:
+
+- **A run of neighbours.** Tokens made only of punctuation or whitespace end the run, so 地球、温暖化 never
+  becomes 地球温暖化. A match starts at most `maximumTokensBefore` (4) tokens before the tapped one, and no form
+  sent to the dictionary is longer than `maximumLength` (12) characters, so a tap costs a bounded number of
+  lookups however long the sentence.
+- **The longest entry wins**, as long as it reaches into the tapped token.
+- **Conjugation is undone by `Deinflector`**, so the rules live only there. Every candidate base form is looked
+  up, not just the first that hits, because an ending such as った fits several verbs: 通った is 通う or 通る, 行った
+  is 行く or 行う, and only the reading tells them apart. A match must be a verb or い-adjective (v1, v5, vk, vz,
+  adj-i) whose kanji form starts with the text's first character, so a noun followed by kana is not read as a
+  conjugated word. Without a reading, the most specific candidate comes first (行った is 行く).
+- **A particle does not end a kanji-led match** (は が を に で も と へ や の): 今日 + は stays 今日 and is not
+  こんにちは.
+- **Kana grammar is an entry, kana nouns are not.** A run starting in kana matches only entries of 3 or more
+  characters tagged as expressions, particles, conjunctions, auxiliaries or suffixes, so に + あたっ + て is
+  にあたって and から + と + いっ + て is からといって, but から + だ is から and not 体.
+- **One token alone** tries the lemma, then the dictionary form of a stem a tokenizer leaves bare (なっ as なる,
+  し as する), then the surface, and for kana, its deinflected form.
+- **No entry, no answer.** When the dictionary has nothing (球読, a store over `EmptyJMDictStorage`, a tapped
+  "、", an index outside the array), the result is `nil`. A meaning is never pieced together from kanji, and a
+  compound with no entry (購買意欲) gives the entry of whichever part was tapped.
+
+How it ranks `entries`, each rule breaking ties in the one before:
+
+1. **The reading in context**: 際 read さい puts "occasion" before "edge", whatever the dictionary's order.
+   Katakana and hiragana compare equal. For a conjugated stem or a lemma the token's reading need only start
+   the entry's, once the kana the surface ends with are taken off it: 行っ read おこなっ is compared as おこな and
+   fits おこなう, not いく; 降っ read ふっ fits ふる, not くだる. A reading of the kanji alone (読ん read よ) is used
+   as it is.
+2. **The part of speech**, for one token or a conjugated word: ある tagged 連体詞 or `adj-pn` puts 或る first. A
+   compound or kana phrase over several tokens skips this rule, since no one token's tag describes it.
+3. **For a plain-kana form, the everyday word**: the kanji it is usually written with when written at all (ある
+   as 有る, なる as 成る), then function words (は is the particle, not 羽), then kana-only entries.
+4. **Dictionary order.**
+
+The resolver is a `Sendable` value that only reads its store and prints nothing.
+
 ## Kanji lookup: `KanjiStore`
 
 `KanjiStore()` opens the bundled KANJIDIC2. `init(databaseURL:)` points it at another build (a test fixture,
