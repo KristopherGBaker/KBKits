@@ -21,6 +21,10 @@ public struct JMDictWordResolver: Sendable {
         public var lemma: String?
         /// The part of speech: an IPADIC or UniDic label, of which only the top level counts (名詞,
         /// 動詞, 連体詞, or 名詞,一般 and 名詞-普通名詞-一般), or a JMdict code (n, v5r, adj-pn).
+        ///
+        /// It describes this token's own word, so it ranks the entries of a match on this token alone and of
+        /// a conjugated form this token starts (読ん tagged 動詞 for 読む). An exact match over several
+        /// tokens, a compound or a kana phrase, is ranked by its reading and then dictionary order instead.
         public var partOfSpeech: String?
 
         /// A token. Only the surface is required; every other field only sharpens the ranking.
@@ -128,6 +132,7 @@ private extension JMDictWordResolver {
             if ends.contains(length), last > 0, kanaOnly || Self.isPlausibleEnding(tokens[start + last]) {
                 let entries = kanaOnly ? phrases(form) : store.lookup(form: form)
                 if !entries.isEmpty {
+                    // No part of speech: one token's tag doesn't describe a word made of several.
                     let ranked = rank(entries, reading: Self.reading(of: tokens[range]))
                     return (length, Part(form: form, tokenRange: range, entries: ranked))
                 }
@@ -150,15 +155,21 @@ private extension JMDictWordResolver {
         }
     }
 
-    /// 読んで → 読む, through the store's deinflection. Only verbs and い-adjectives that keep the
-    /// written stem count, so a noun followed by kana isn't mistaken for a conjugated word.
+    /// 読んで → 読む, through `Deinflector`. Only verbs and い-adjectives that keep the written stem
+    /// count, so a noun followed by kana isn't mistaken for a conjugated word.
+    ///
+    /// Every candidate base form is looked up, not just the first that hits, because an ending such as
+    /// った fits several verbs (通った is 通う or 通る) and only the reading can tell them apart. Without a
+    /// reading, the most specific candidate's entries still come first.
     func conjugated(_ form: String, first: Token) -> (form: String, entries: [JMDictEntry])? {
         guard form.last.map(Self.isHiragana) == true, let lead = form.first,
               store.lookup(form: form, limit: 1).isEmpty else { return nil }
-        let entries = store.lookup(deinflecting: form).filter { entry in
-            Self.conjugates(entry) && entry.kanjiForms.contains { $0.first == lead }
+        var seen = Set<Int>()
+        let entries = Deinflector.candidates(for: form).flatMap { store.lookup(form: $0) }.filter { entry in
+            Self.conjugates(entry) && entry.kanjiForms.contains { $0.first == lead } && seen.insert(entry.id).inserted
         }
-        let ranked = rank(entries, reading: first.reading, readingIsPrefix: true, partOfSpeech: first.partOfSpeech)
+        let reading = first.reading.map { Self.stem(of: $0, writtenAs: first.surface) }
+        let ranked = rank(entries, reading: reading, readingIsPrefix: true, partOfSpeech: first.partOfSpeech)
         guard let best = ranked.first else { return nil }
         // Of the entry's spellings, the one the text uses.
         let spelling = best.kanjiForms.max { $0.commonPrefix(with: form).count < $1.commonPrefix(with: form).count }
@@ -174,7 +185,9 @@ private extension JMDictWordResolver {
         for form in [lemma, Self.bareStems[text], text].compactMap(\.self) {
             let entries = store.lookup(form: form)
             guard !entries.isEmpty else { continue }
-            let ranked = rank(entries, reading: token.reading, readingIsPrefix: form != text,
+            // A lemma's reading only starts with the surface's, okurigana aside (通っ とおっ for 通る).
+            let reading = form == text ? token.reading : token.reading.map { Self.stem(of: $0, writtenAs: text) }
+            let ranked = rank(entries, reading: reading, readingIsPrefix: form != text,
                               kana: Self.hasKanji(form) ? nil : form, partOfSpeech: token.partOfSpeech)
             return Resolution(form: form, entries: ranked, tokenRange: index..<(index + 1), parts: [])
         }
@@ -305,6 +318,16 @@ private extension JMDictWordResolver {
     static func isWordLike(_ token: Token) -> Bool { !token.surface.trimmingCharacters(in: separators).isEmpty }
 
     static func reading(of tokens: ArraySlice<Token>) -> String { tokens.map { $0.reading ?? $0.surface }.joined() }
+
+    /// The part of `reading` the kanji cover: the kana the surface ends with are taken off (おこなっ
+    /// for 行っ is おこな), so it can start a dictionary form's reading whose okurigana differ (おこなう).
+    /// A reading that doesn't end with that kana (よ for 読ん) is left alone.
+    static func stem(of reading: String, writtenAs surface: String) -> String {
+        let okurigana = JMDictStore.hiragana(String(surface.reversed().prefix(while: isHiragana).reversed()))
+        let folded = JMDictStore.hiragana(reading)
+        guard !okurigana.isEmpty, folded.count > okurigana.count, folded.hasSuffix(okurigana) else { return reading }
+        return String(folded.dropLast(okurigana.count))
+    }
 
     static func isHiragana(_ character: Character) -> Bool {
         character.unicodeScalars.allSatisfy { (0x3041...0x309F).contains($0.value) }
