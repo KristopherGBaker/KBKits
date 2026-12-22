@@ -3,6 +3,22 @@
 KBKits is versioned as one package: every product shares the root package's version. See
 `README.md`, "Releasing".
 
+## Unreleased
+
+### Added
+
+- KBDictionaryKit: `JMDictWordResolver`, which finds the JMdict entries a learner means when they tap one token of
+  a sentence. `resolve(_:tapped:)` takes plain tokens (`Token`: surface, and optionally the reading in context,
+  the lemma and the part of speech) and the tapped index. It returns a `Resolution`: the dictionary form matched,
+  the entries best first, the token range covered and, for a compound, each `Part` with its own entries. The
+  longest entry covering the tapped token wins, so any token of 地球温暖化 opens the compound. Conjugation is undone
+  across tokens through `JMDictStore.lookup(deinflecting:)` (読ん + で is 読む), and the reading in context ranks
+  homographs (際 read さい). A particle does not end a kanji-led match (今日 + は is not こんにちは), and kana grammar
+  such as にあたって is matched while kana neighbours that only spell a noun are not. The part of speech, as an
+  IPADIC or UniDic label or a JMdict code, ranks entries after the reading. Lookups are bounded at 12 characters
+  and 4 tokens before the tap. When the dictionary has no entry the result is `nil`; nothing is pieced together
+  from kanji. Additive: no existing symbol changes. See `Packages/KBDictionaryKit/README.md`.
+
 ## 1.4.0
 
 ### Added
