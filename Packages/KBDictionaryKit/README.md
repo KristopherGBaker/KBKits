@@ -189,8 +189,10 @@ conforms; tests pass fakes). `validate(surface:baseForm:ojtReading:)` returns a 
 
 - `.consistent(segmentation:)`: the dictionary corroborates the reading. Keep it.
 - `.impossible(repair:)`: the dictionary knows this exact surface, and the reading matches nothing it lists.
-  Apply the `ReadingRepair` (its first reading, with spans only when that exact pair has a row).
-- `.unknown`: the dictionary does not know the surface. Leave the analyzer alone.
+  Apply the `ReadingRepair` (its first reading, with spans only when that exact pair has a row). A token of 来る
+  whose okurigana settles the stem (来た read らいた) is the one other case; its repair is the verb's reading.
+- `.unknown`: the dictionary cannot judge the reading, usually because it does not know the surface (also the
+  stem of 来る that no okurigana settles; see rule 6). Leave the analyzer alone.
 
 ```swift
 let validator = ReadingValidator(dictionary: words)
@@ -209,18 +211,27 @@ The rules, in order:
 1. **Kana-only surfaces** (する, コーヒー) read as themselves and are always consistent.
 2. **Exact corroboration**: the reading is one the dictionary lists for the surface. Contextual choices such
    as 行った as いった or おこなった are both correct, so both are kept.
-3. **Inflected corroboration**: a base form's reading is carried to the surface by swapping the kana tail
-   (行く いく for 行った gives いった). An unsound transfer (来る くる for 来た gives くた) fails the comparison,
-   so inflected surfaces are never overridden.
-4. **Sandhi corroboration**: the reading is a listed one with a regular change a neighbor caused, which a
+3. **Ka-hen corroboration**: 来 is judged by its own verb. When the base form is 来る, or a compound ending in
+   来る with kana before the 来 (やって来る, 持って来る), き, こ or く over the 来 followed by the surface's kana is
+   kept: the bare 来 the analyzer splits off 来て, and 来た, 来ない, 来られる alike. The dictionary's 来 is the
+   noun らい, so without this rule the verb's readings were overridden. 出来る (でき) and 来 under any other base
+   form (来月, 以来, the noun 来) are not affected.
+4. **Inflected corroboration**: a base form's reading is carried to the surface by swapping the kana tail
+   (行く いく for 行った gives いった). An unsound transfer (来る くる for 来た gives くた) only fails the comparison;
+   rule 3 covers 来る.
+5. **Sandhi corroboration**: the reading is a listed one with a regular change a neighbor caused, which a
    dictionary never lists. Handakuon on the first mora (分 ふん as ぷん in 三十分, 本 ほん as ぽん in 三本) and
    gemination on the last (八 はち as はっ in 八分) are accepted. Without this, 五時三十八分 was "repaired" to
    ごじさんじゅうはちぶ. Rendaku (か to が) is deliberately not accepted: on a measured corpus it only cost
    correct readings, because a rendaku reading is also an ordinary word-initial reading and telling them apart
    needs a word boundary this seam does not have. 連声, vowel fusion and irregular counter forms are not
    modeled.
-5. **Impossible**: the dictionary knows the exact surface and none of the above matched.
-6. **Unknown** otherwise.
+6. **Ka-hen repair**: a token of 来る itself (not a compound) that nothing corroborated (来た read らいた) is impossible only when its
+   okurigana settles the stem: た, て, ます give き, ない, よう, い give こ, る, れば give く, so 来た is repaired to
+   きた and 来る to くる (with that pair's spans when it has a row). A bare 来, or another tail (来たら), keeps
+   the analyzer's reading as unknown and never falls through to the noun's らい.
+7. **Impossible**: the dictionary knows the exact surface and none of the above matched.
+8. **Unknown** otherwise.
 
 A wrong override is worse than a missed fix, so every ambiguity leans away from `.impossible`.
 

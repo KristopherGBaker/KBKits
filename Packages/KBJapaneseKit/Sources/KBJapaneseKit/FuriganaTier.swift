@@ -59,9 +59,12 @@ public enum FuriganaTier {
     ) -> (@Sendable (String, TokenAnnotation) -> ReadingPayload?)? {
         guard let dictionary else { return nil }
         let validator = ReadingValidator(dictionary: dictionary)
-        let cache = Mutex<[String: ReadingPayload?]>([:])
+        // Keyed on the base form too: the verdict depends on it. 来 read き is the verb under
+        // 来る and keeps き, but under the noun 来 it is repaired to らい; one must not answer
+        // for the other.
+        let cache = Mutex<[AnnotatedKey: ReadingPayload?]>([:])
         return { surface, annotation in
-            let key = "\(surface)|\(annotation.reading)"
+            let key = AnnotatedKey(surface: surface, reading: annotation.reading, baseForm: annotation.baseForm)
             if let hit = cache.withLock({ $0[key] }) { return hit }
             let value = payload(surface: surface, validator: validator,
                                 reading: { _ in annotation.reading },
@@ -69,6 +72,14 @@ public enum FuriganaTier {
             cache.withLock { $0[key] = value }
             return value
         }
+    }
+
+    /// What an annotated payload depends on: the surface, the reading under validation and the
+    /// base form the validator judges it by.
+    private struct AnnotatedKey: Hashable {
+        let surface: String
+        let reading: String
+        let baseForm: String?
     }
 
     /// One surface (a token, or a merged okurigana-join candidate) through the

@@ -149,3 +149,75 @@ struct FuriganaContextTierTests {
         #expect(FuriganaTier.annotatedPayloadProvider(dictionary: nil) == nil)
     }
 }
+
+/// 来 through the annotated tier, as the sentence analysis hands it over: 来て arrives as
+/// 来[き]<来る> + て, so the tier sees the bare 来 that JMdict lists as らい. The verb's reading
+/// must survive, and 来 under another base must still read as the noun, whichever comes first.
+@Suite("FuriganaContext: 来 judged by its own verb")
+struct FuriganaContextKaHenTests {
+
+    private func dictionary() -> SpyDictionary {
+        SpyDictionary(readings: ["来": ["らい"], "来る": ["くる"]])
+    }
+
+    /// One sentence token, with the base form the analysis gives and the reading the tier
+    /// must show (nil: kana, nothing to annotate).
+    private struct Token {
+        let surface: String
+        let annotation: TokenAnnotation
+        let expected: String?
+
+        init(_ surface: String, _ reading: String, base: String, expected: String?) {
+            self.surface = surface
+            self.annotation = TokenAnnotation(reading: reading, baseForm: base)
+            self.expected = expected
+        }
+    }
+
+    /// The sentence tokens of 来て, 来ます and 来ない.
+    private let verbTokens = [
+        Token("来", "き", base: "来る", expected: "き"), Token("て", "て", base: "て", expected: nil),
+        Token("来", "き", base: "来る", expected: "き"), Token("ます", "ます", base: "ます", expected: nil),
+        Token("来", "こ", base: "来る", expected: "こ"), Token("ない", "ない", base: "ない", expected: nil)
+    ]
+
+    @Test("the verb's 来 keeps き, then 来 as a noun still reads らい")
+    func verbThenNoun() throws {
+        let tier = try #require(FuriganaTier.annotatedPayloadProvider(dictionary: dictionary()))
+        #expect(tier("来", TokenAnnotation(reading: "き", baseForm: "来る"))?.reading == "き")
+        #expect(tier("来", TokenAnnotation(reading: "き", baseForm: "来"))?.reading == "らい")
+    }
+
+    @Test("the noun first does not poison the verb that follows")
+    func nounThenVerb() throws {
+        let tier = try #require(FuriganaTier.annotatedPayloadProvider(dictionary: dictionary()))
+        #expect(tier("来", TokenAnnotation(reading: "き", baseForm: "来"))?.reading == "らい")
+        #expect(tier("来", TokenAnnotation(reading: "き", baseForm: "来る"))?.reading == "き")
+    }
+
+    @Test("来て, 来ます, 来ない token by token, then 来 under another base")
+    func sentenceTokensThenNoun() throws {
+        let tier = try #require(FuriganaTier.annotatedPayloadProvider(dictionary: dictionary()))
+        for token in verbTokens {
+            #expect(tier(token.surface, token.annotation)?.reading == token.expected,
+                    "\(token.surface) under \(token.annotation.baseForm ?? "nil")")
+        }
+        #expect(tier("来", TokenAnnotation(reading: "き", baseForm: "来"))?.reading == "らい")
+    }
+
+    @Test("来 under another base first, then 来て, 来ます, 来ない token by token")
+    func nounThenSentenceTokens() throws {
+        let tier = try #require(FuriganaTier.annotatedPayloadProvider(dictionary: dictionary()))
+        #expect(tier("来", TokenAnnotation(reading: "き", baseForm: "来"))?.reading == "らい")
+        for token in verbTokens {
+            #expect(tier(token.surface, token.annotation)?.reading == token.expected,
+                    "\(token.surface) under \(token.annotation.baseForm ?? "nil")")
+        }
+    }
+
+    @Test("a wrong verb reading the surface settles is repaired: 来た read らいた becomes きた")
+    func repairsFromTheSurface() throws {
+        let tier = try #require(FuriganaTier.annotatedPayloadProvider(dictionary: dictionary()))
+        #expect(tier("来た", TokenAnnotation(reading: "らいた", baseForm: "来る"))?.reading == "きた")
+    }
+}

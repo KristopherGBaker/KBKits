@@ -19,10 +19,11 @@ extension JMDictStore: ReadingDictionary {
     }
 }
 
-/// The repair payload carried by an `impossible` verdict: the dictionary reading to
-/// apply, plus its segmentation only when the exact (form, reading) pair has a
-/// JmdictFurigana row. 無暗 repairs to むやみ via the entry_form variant, but only the
-/// sibling variant 無闇 has segmentation — it must not be borrowed, so 無暗 carries nil.
+/// The repair payload carried by an `impossible` verdict: the reading to apply (the
+/// dictionary's, or for a token of 来る the one its okurigana settles), plus its
+/// segmentation only when the exact (form, reading) pair has a JmdictFurigana row. 無暗
+/// repairs to むやみ via the entry_form variant, but only the sibling variant 無闇 has
+/// segmentation — it must not be borrowed, so 無暗 carries nil.
 public struct ReadingRepair: Sendable, Hashable {
     public let reading: String
     public let segmentation: [FuriganaSpan]?
@@ -39,9 +40,13 @@ public enum ReadingVerdict: Sendable, Hashable {
     /// (form, reading) segmentation when available, for per-kanji ruby placement only.
     case consistent(segmentation: [FuriganaSpan]?)
     /// The reading is impossible for a form the dictionary knows exactly — override
-    /// with the repair (這入る, 行衛, 無暗: OpenJTalk's dictionary lacks the form).
+    /// with the repair (這入る, 行衛, 無暗: OpenJTalk's dictionary lacks the form). Also a token
+    /// of 来る read as something no conjugation gives, when its okurigana settles the stem:
+    /// 来た read らいた repairs to きた.
     case impossible(repair: ReadingRepair?)
-    /// The dictionary doesn't know the form — leave OpenJTalk's output untouched.
+    /// The dictionary cannot judge the reading — leave OpenJTalk's output untouched. Either
+    /// it doesn't know the form, or it knows the form only as another word: the stem of 来る
+    /// read くる with no okurigana to settle it, where JMdict's 来 is the noun らい.
     case unknown
 }
 
@@ -49,10 +54,16 @@ public enum ReadingVerdict: Sendable, Hashable {
 ///
 /// Trusts OpenJTalk whenever the dictionary corroborates its reading (`consistent`:
 /// contextual choices like 行った→いった/おこなった are both correct), overrides ONLY when
-/// the reading is impossible for an exactly-known form (`impossible`), and keeps hands
-/// off everything else (`unknown`). A wrong override is worse than a missed fix, so
-/// every ambiguity biases away from `impossible`: inflected surfaces (来た) are never
-/// exact-form hits and therefore can never be overridden.
+/// the reading is impossible for an exactly-known form or for the 来る token described
+/// below (`impossible`), and keeps hands off everything else (`unknown`). A wrong override
+/// is worse than a missed fix, so every ambiguity biases away from `impossible`.
+///
+/// 来 is judged by its own verb. With base form 来る (or a compound ending in it, such as
+/// やって来る), き, こ or く over the stem plus the surface's kana is corroborated, for the bare
+/// 来 the analysis splits off 来て as much as for 来た: JMdict's 来 is the noun らい, and the
+/// verb's readings must never be overridden by it. A reading that is not ka-hen is repaired
+/// only when the okurigana settles the stem (来た → きた, 来ない → こない, 来る → くる); a bare
+/// 来 is never guessed at. See `KaHenToken`.
 public struct ReadingValidator: Sendable {
     private let dictionary: any ReadingDictionary
 
@@ -86,8 +97,9 @@ public struct ReadingValidator: Sendable {
     /// render path for information already in hand. `validate` delegates here, so no existing
     /// caller or pattern match changes.
     ///
-    /// The list is EMPTY when the dictionary does not know the surface, which is also the
-    /// `.unknown` case: no alternatives can be offered for a form nothing lists.
+    /// The list is EMPTY when the dictionary does not know the surface: no alternatives can be
+    /// offered for a form nothing lists. That is the usual `.unknown` case; the stem of 来る
+    /// left alone is the exception, carrying what the dictionary lists for the noun 来.
     public func detailed(
         surface: String,
         ojtReading: String,
@@ -107,11 +119,20 @@ public struct ReadingValidator: Sendable {
             return (.consistent(segmentation: spans.isEmpty ? nil : spans), directReadings)
         }
 
+        // 1.5 Ka-hen corroboration: a token of 来る reads き, こ or く over its 来, then its
+        //     kana. Runs before anything can call the reading impossible, because the bare
+        //     来 split off 来て is also JMdict's noun 来 (らい), and the transfer in step 2
+        //     cannot produce the stem's き or こ (来る+くる gives く, and くた for 来た).
+        let base = baseForm().flatMap { $0.isEmpty ? nil : $0 }
+        let kaHen = base.flatMap { KaHenToken(surface: surface, base: $0) }
+        if let kaHen, kaHen.corroborates(reading, baseReadings: { dictionary.readings(forForm: kaHen.base) }) {
+            return (.consistent(segmentation: nil), directReadings)
+        }
+
         // 2. Inflected corroboration: adjust base readings to the surface (行く+いく for
-        //    行った → いった) and compare. An unsound transfer (ka-hen: 来る+くる → くた)
-        //    simply fails the comparison, keeping 来た=きた out of the override path.
+        //    行った → いった) and compare. Ka-hen is step 1.5's: its transfer only fails here.
         var bases: [String] = []
-        if let base = baseForm(), !base.isEmpty, base != surface { bases.append(base) }
+        if let base, base != surface { bases.append(base) }
         bases += Deinflector.candidates(for: surface)
         for base in bases {
             for baseReading in dictionary.readings(forForm: base)
@@ -137,6 +158,13 @@ public struct ReadingValidator: Sendable {
             return (.consistent(segmentation: moved), directReadings)
         }
 
+        // 2.75 A token of 来る that nothing corroborated is judged by its verb, never by the
+        //      noun 来 step 3 would find. The okurigana settles the stem for the common
+        //      tails (来た → きた); otherwise, and always for a bare 来, the reading is kept.
+        if let kaHen, kaHen.startsAtStem {
+            return (kaHenVerdict(kaHen, surface: surface), directReadings)
+        }
+
         // 3. The dictionary knows the exact surface form, and the reading matches nothing
         //    it lists → impossible. Repair with the first dictionary reading, carrying
         //    segmentation only when the exact (form, reading) pair has a furigana row.
@@ -148,6 +176,14 @@ public struct ReadingValidator: Sendable {
 
         // 4. No dictionary knowledge at all → hands off.
         return (.unknown, [])
+    }
+
+    /// Step 2.75's verdict for a token of 来る starting at its 来: the repair the okurigana
+    /// settles, with the exact pair's spans when it has a row, or hands off.
+    private func kaHenVerdict(_ kaHen: KaHenToken, surface: String) -> ReadingVerdict {
+        guard let repaired = kaHen.repairReading else { return .unknown }
+        let spans = dictionary.furiganaSegments(form: surface, reading: repaired)
+        return .impossible(repair: ReadingRepair(reading: repaired, segmentation: spans.isEmpty ? nil : spans))
     }
 
     /// A reading for a surface the ANALYSER could not read at all, taken from the dictionary.
@@ -215,8 +251,8 @@ public struct ReadingValidator: Sendable {
     /// kana tails after the shared stem (行く+いく, surface 行った → いった). Returns nil
     /// when the transfer isn't structurally sound: no shared stem, a kanji tail (the
     /// words merely share a prefix), or a base reading that doesn't end in the base's
-    /// kana tail. Ka-hen mistransfers (来る → くた for 来た) survive this check but are
-    /// rejected by the caller's equality comparison — they can only fail to match.
+    /// kana tail. Ka-hen mistransfers (来る → くた for 来た) survive this check and can only
+    /// fail the caller's comparison; 来る's readings are corroborated by `KaHenToken` instead.
     static func surfaceReading(base: String, baseReading: String, surface: String) -> String? {
         let baseChars = Array(base)
         let surfaceChars = Array(surface)

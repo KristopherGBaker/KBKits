@@ -97,7 +97,8 @@ struct ReadingValidatorSafetyTests {
         if case .impossible = verdict {
             Issue.record("来た+きた must never be impossible (got \(verdict))")
         }
-        #expect(verdict == .unknown)  // no exact-form hit → hands off, no repair
+        // Judged by its own verb: き over a ka-hen stem is corroborated, with no spans to borrow.
+        #expect(verdict == .consistent(segmentation: nil))
     }
 
     @Test func kanaOnlySurfacesAreNeverImpossible() {
@@ -159,5 +160,99 @@ struct ReadingValidatorRepairTests {
         // borrowed, so the repair carries reading only.
         let verdict = validator.validate(surface: "無暗", baseForm: "無暗", ojtReading: "むくら")
         #expect(verdict == .impossible(repair: ReadingRepair(reading: "むやみ", segmentation: nil)))
+    }
+}
+
+/// 来 judged by its own verb. The analysis splits 来て into 来[き]<来る> + て, so the surface
+/// that reaches the validator is the bare 来, which JMdict lists as a word of its own (らい).
+/// The ka-hen transfer (来る+くる) can never produce き or こ, so without a rule for the verb
+/// step 3 called every correct reading impossible and showed らい over 来て, 来た, 来ない.
+struct ReadingValidatorKaHenTests {
+    private let validator = ReadingValidator(dictionary: FakeDictionary(
+        readingsByForm: ["来": ["らい"], "来る": ["くる"],
+                         "来月": ["らいげつ"], "以来": ["いらい"], "将来": ["しょうらい"],
+                         "やって来る": ["やってくる"], "持って来る": ["もってくる"]],
+        segmentationByPair: ["来る|くる": "0:く"]
+    ))
+
+    private func verdict(_ surface: String, _ reading: String, base: String?) -> ReadingVerdict {
+        validator.validate(surface: surface, baseForm: base, ojtReading: reading)
+    }
+
+    private func isImpossible(_ verdict: ReadingVerdict) -> Bool {
+        if case .impossible = verdict { return true }
+        return false
+    }
+
+    @Test(arguments: ["き", "こ", "く", "キ"])
+    func bareStemOfTheVerbKeepsItsReading(reading: String) {
+        #expect(verdict("来", reading, base: "来る") == .consistent(segmentation: nil))
+    }
+
+    @Test func bareStemWithoutTheVerbIsStillTheNoun() {
+        // No base, or the analysis saying 来 is its own word: today's behaviour, らい wins.
+        let repair = ReadingRepair(reading: "らい", segmentation: nil)
+        #expect(verdict("来", "き", base: nil) == .impossible(repair: repair))
+        #expect(verdict("来", "き", base: "来") == .impossible(repair: repair))
+        #expect(verdict("来", "らい", base: "来") == .consistent(segmentation: nil))
+    }
+
+    @Test(arguments: [("来た", "きた"), ("来て", "きて"), ("来ます", "きます"), ("来ない", "こない"),
+                      ("来られる", "こられる"), ("来させる", "こさせる"), ("来い", "こい"),
+                      ("来よう", "こよう"), ("来れば", "くれば")])
+    func stemWithOkuriganaKeepsItsReading(surface: String, reading: String) {
+        #expect(verdict(surface, reading, base: "来る") == .consistent(segmentation: nil))
+    }
+
+    @Test func compoundsEndingInTheVerbAreCorroborated() {
+        #expect(verdict("来", "き", base: "やって来る") == .consistent(segmentation: nil))
+        #expect(verdict("持って来た", "もってきた", base: "持って来る") == .consistent(segmentation: nil))
+        // The prefix must still read as the dictionary says, and 来 as the verb.
+        #expect(verdict("持って来た", "じってきた", base: "持って来る") != .consistent(segmentation: nil))
+        #expect(verdict("持って来た", "もってらいた", base: "持って来る") != .consistent(segmentation: nil))
+    }
+
+    @Test func notTheVerbIsUnchanged() {
+        #expect(verdict("来月", "らいげつ", base: "来月") == .consistent(segmentation: nil))
+        #expect(verdict("以来", "いらい", base: "以来") == .consistent(segmentation: nil))
+        #expect(verdict("将来", "しょうらい", base: "将来") == .consistent(segmentation: nil))
+        #expect(verdict("来月", "きげつ", base: "来月")
+            == .impossible(repair: ReadingRepair(reading: "らいげつ", segmentation: nil)))
+    }
+
+    @Test func dekiruIsNotKaHen() {
+        let dekiru = ReadingValidator(dictionary: FakeDictionary(
+            readingsByForm: ["出来": ["でき"], "出来る": ["できる"]]))
+        #expect(dekiru.validate(surface: "出来", baseForm: "出来る", ojtReading: "でき")
+            == .consistent(segmentation: nil))
+        #expect(dekiru.validate(surface: "出来", baseForm: "出来る", ojtReading: "でこ")
+            == .impossible(repair: ReadingRepair(reading: "でき", segmentation: nil)))
+    }
+
+    @Test(arguments: [("来た", "らいた", "きた"), ("来て", "らいて", "きて"), ("来ます", "らいます", "きます"),
+                      ("来ない", "らいない", "こない"), ("来よう", "らいよう", "こよう"), ("来い", "らいい", "こい"),
+                      ("来れば", "らいれば", "くれば")])
+    func wrongVerbReadingIsRepairedFromTheSurface(surface: String, reading: String, repaired: String) {
+        #expect(verdict(surface, reading, base: "来る")
+            == .impossible(repair: ReadingRepair(reading: repaired, segmentation: nil)))
+    }
+
+    @Test func repairCarriesTheExactPairsSpans() {
+        let spans = [FuriganaSpan(range: 0..<1, kana: "く"), FuriganaSpan(range: 1..<2, kana: nil)]
+        #expect(verdict("来る", "らいる", base: "来る")
+            == .impossible(repair: ReadingRepair(reading: "くる", segmentation: spans)))
+    }
+
+    @Test(arguments: [("来たら", "らいたら"), ("来られる", "らいられる"), ("来", "らい"), ("来", "くる"), ("来", "ら")])
+    func nothingIsGuessedWithoutASurfaceToGoBy(surface: String, reading: String) {
+        let result = verdict(surface, reading, base: "来る")
+        #expect(!isImpossible(result), "\(surface)/\(reading) must not be overridden (got \(result))")
+    }
+
+    @Test func regularVerbsAreNotLoosened() {
+        // The き/こ/く acceptance belongs to 来る alone: 行 read こ under 行く stays impossible.
+        let iku = ReadingValidator(dictionary: FakeDictionary(
+            readingsByForm: ["行": ["ぎょう", "こう"], "行く": ["いく"]]))
+        #expect(isImpossible(iku.validate(surface: "行", baseForm: "行く", ojtReading: "こ")))
     }
 }
