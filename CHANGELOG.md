@@ -3,6 +3,24 @@
 KBKits is versioned as one package: every product shares the root package's version. See
 `README.md`, "Releasing".
 
+## 1.5.1
+
+### Fixed
+
+- KBDictionaryKit: `ReadingValidator` judges 来 by its own verb. The analyzer splits 来て into 来 + て, so the
+  validator saw the bare 来, which JMdict lists as the noun らい. The reading carried over from 来る (くる) can never
+  give き or こ, so correct readings were called impossible: 来て, 来た, 来ます and 来ない showed らい. Now, when the
+  base form is 来る or a compound ending in it with kana before the 来 (やって来る, 持って来る), き, こ or く over the
+  来 followed by the surface's kana is kept, for the bare 来 and for 来 with okurigana. A reading that is not
+  ka-hen is repaired only when the okurigana settles it (来た read らいた becomes きた, 来ない becomes こない, 来る
+  becomes くる); a bare 来, or a tail such as 来たら, keeps the analyzer's reading as `.unknown`. Only the verb 来 is
+  affected: 来月, 以来, 将来, 来 under any other base form, 出来る (でき) and every regular verb and adjective are judged
+  as before.
+- KBJapaneseKit: `FuriganaTier.annotatedPayloadProvider` caches per surface, reading and base form. Keyed by
+  surface and reading alone, 来 read き as a noun answered for 来 read き as the verb, and the other way round.
+
+Consumers change nothing: no symbol is added or changed.
+
 ## 1.5.0
 
 ### Added
